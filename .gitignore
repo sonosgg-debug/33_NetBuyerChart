@@ -7,6 +7,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# App data caches
+data/cache/
+*.pkl
+*.db
+
 # Streamlit config
 # Streamlit secrets (config.toml은 다크 테마 적용을 위해 git에 포함)
 .streamlit/secrets.toml
