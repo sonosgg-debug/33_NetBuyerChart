@@ -341,7 +341,7 @@ with st.sidebar:
     st.markdown("")
     col_btn1, col_btn2 = st.columns(2)
     with col_btn1:
-        btn_update = st.button("🔄 새로고침", use_container_width=True, help="데이터 캐시를 초기화하고 최신 정보를 다시 불러옵니다.")
+        btn_update = st.button("🔄 Update", use_container_width=True, help="데이터 캐시를 초기화하고 최신 정보를 다시 불러옵니다.")
     with col_btn2:
         submit_button = st.button("🔍 조회", type="primary", use_container_width=True, help="선택한 조건으로 대시보드를 새로고침합니다.")
 
