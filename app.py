@@ -31,7 +31,10 @@ from data_loader import (
     load_stock_tickers,
     calculate_dates,
     fetch_and_process_data,
-    get_latest_expected_trading_day
+    get_latest_expected_trading_day,
+    is_krx_trading_day,
+    fetch_majors_net_buying_tables,
+    build_majors_net_buying_excel,
 )
 
 STANDARD_CHART_THEME = {
@@ -107,9 +110,9 @@ st.markdown("""
         font-weight: 500 !important;
         height: 38px !important;
         min-height: 38px !important;
-        max-height: 38px !important;
-        line-height: 36px !important;
+        line-height: 1.2 !important;
         padding: 0 16px !important;
+        white-space: nowrap !important;
         display: inline-flex !important;
         align-items: center !important;
         justify-content: center !important;
@@ -308,7 +311,7 @@ with st.sidebar:
     selected_period = st.selectbox("조회 기간", periods, index=periods.index("3M"))
 
     # 투자자 선택
-    investors = ["외국인", "투신", "사모", "연기금", "기관합계", "개인"]
+    investors = ["외국인", "투신", "사모", "연기금", "투신+사모+연기금", "기관합계", "개인"]
     selected_investor = st.selectbox("분석 투자자", investors, index=0)
 
     # 액션 버튼 (Update & 조회)
@@ -321,163 +324,362 @@ with st.sidebar:
 
     if btn_update:
         st.cache_data.clear()
+        st.session_state.pop("majors_sheets", None)
+        st.session_state.pop("majors_meta", None)
+        st.session_state.pop("majors_excel_bytes", None)
         st.rerun()
 
+    # -------------------------------------------------------------------------
+    # 메이저 수급 누적 현황 필터 (27번 앱 사이드바 구조 동일)
+    # -------------------------------------------------------------------------
+    st.markdown("<hr style='border: 0; height: 1px; background-color: #334155; margin: 16px 0 14px 0;'>", unsafe_allow_html=True)
+    st.markdown("<div style='font-size: 0.95rem; font-weight: 700; color: #e2e8f0; margin-bottom: 8px;'>📊 메이저 수급 현황 필터</div>", unsafe_allow_html=True)
+
+    # 1. 시장 선택
+    market_choice = st.radio(
+        "🏛️ 시장 선택",
+        ["코스피 (KOSPI)", "코스닥 (KOSDAQ)", "전체 (ALL)"],
+        index=2,
+        horizontal=True,
+    )
+    market_map = {
+        "코스피 (KOSPI)": "KOSPI",
+        "코스닥 (KOSDAQ)": "KOSDAQ",
+        "전체 (ALL)": "ALL",
+    }
+    selected_market = market_map.get(market_choice, "ALL")
+
+    # 2. 대상 범위 (Scope)
+    st.markdown("<div style='font-size: 0.95rem; font-weight: 700; color: #e2e8f0; margin: 10px 0 6px 0;'>🎯 대상 범위 (Scope)</div>", unsafe_allow_html=True)
+    SCOPES = [
+        "시총 상위 200 (쾌속 모드)",
+        "시총 상위 500 (확장 모드)",
+        "코스피 200 / 코스닥 150",
+        "시장 전체 종목 (전체 모드)",
+    ]
+    selected_scope = st.selectbox(
+        "대상 범위",
+        SCOPES,
+        index=1,
+        label_visibility="collapsed",
+    )
+
+    # 3. 최소 시가총액 (억 원)
+    MIN_MARKET_CAP_OPTIONS = [0, 300, 500, 1000, 2000, 3000, 5000, 10000]
+    st.markdown("<div style='font-size: 0.95rem; font-weight: 700; color: #e2e8f0; margin: 10px 0 6px 0;'>💰 최소 시가총액 (억 원)</div>", unsafe_allow_html=True)
+    min_mkt_cap_eok = st.select_slider(
+        "최소 시가총액",
+        options=MIN_MARKET_CAP_OPTIONS,
+        value=5000,
+        format_func=lambda x: f"{x:,}억 원" if x > 0 else "제한 없음 (전체)",
+        label_visibility="collapsed",
+    )
+
+    # 4. 최소 5일 평균 거래대금 (억 원)
+    MIN_TURNOVER_5D_OPTIONS = [0, 10, 20, 30, 50, 100, 200, 300, 500, 1000]
+    st.markdown("<div style='font-size: 0.95rem; font-weight: 700; color: #e2e8f0; margin: 10px 0 6px 0;'>📊 최소 5일 평균 거래대금 (억 원)</div>", unsafe_allow_html=True)
+    min_turnover_5d_eok = st.select_slider(
+        "최소 5일 평균 거래대금",
+        options=MIN_TURNOVER_5D_OPTIONS,
+        value=100,
+        format_func=lambda x: f"{x:,}억 원" if x > 0 else "제한 없음 (전체)",
+        label_visibility="collapsed",
+    )
+
 # -----------------------------------------------------------------------------
-# 메인 화면 시각화 영역 (로그인 장벽 없이 상시 즉시 렌더링)
+# 메인 화면 시각화 영역 (2개 탭: 기존 개별종목 대시보드 + 신규 메이저 수급 누적 현황)
 # -----------------------------------------------------------------------------
-start_date, end_date = calculate_dates(selected_period)
+tab_single, tab_majors = st.tabs(["📈 개별종목 매매동향", "📊 메이저 수급 누적 현황 (엑셀)"])
 
-st.markdown(
-    f"<div style='font-size: 1.20rem; font-weight: 700; color: #8AB4F8; margin: 10px 0 10px 0; display: flex; align-items: center; gap: 8px;'>"
-    f"<span>📊</span> {selected_name} ({selected_ticker}) - {selected_period} 분석"
-    f"</div>",
-    unsafe_allow_html=True
-)
+with tab_single:
+    start_date, end_date = calculate_dates(selected_period)
 
-# 데이터 수집 및 가공
-with st.spinner("수급 및 주가 데이터를 조회하고 있습니다..."):
-    df, info_msg, err_msg = fetch_and_process_data(start_date, end_date, selected_ticker)
+    st.markdown(
+        f"<div style='font-size: 1.20rem; font-weight: 700; color: #8AB4F8; margin: 10px 0 10px 0; display: flex; align-items: center; gap: 8px;'>"
+        f"<span>📊</span> {selected_name} ({selected_ticker}) - {selected_period} 분석"
+        f"</div>",
+        unsafe_allow_html=True
+    )
 
-if err_msg:
-    st.error(err_msg)
-    st.info("💡 팁: 네트워크 일시 오류 또는 거래소 데이터 점검 시간일 수 있습니다. '🔄 새로고침' 버튼을 눌러 다시 시도하세요.")
-elif not df.empty:
-    if info_msg:
-        st.markdown(info_msg, unsafe_allow_html=True)
-        st.markdown("")
+    # 데이터 수집 및 가공
+    with st.spinner("수급 및 주가 데이터를 조회하고 있습니다..."):
+        df, info_msg, err_msg = fetch_and_process_data(start_date, end_date, selected_ticker)
 
-    if selected_investor not in df.columns:
-        st.error(f"선택한 투자자({selected_investor}) 컬럼을 데이터에서 찾을 수 없습니다.")
-        st.stop()
+    if err_msg:
+        st.error(err_msg)
+        st.info("💡 팁: 네트워크 일시 오류 또는 거래소 데이터 점검 시간일 수 있습니다. '🔄 새로고침' 버튼을 눌러 다시 시도하세요.")
+    elif not df.empty:
+        if info_msg:
+            st.markdown(info_msg, unsafe_allow_html=True)
+            st.markdown("")
 
-    # 메인 레이아웃 분할: 좌측(차트 및 일별 테이블, 70%), 우측(기간합계 요약 테이블, 30%)
-    col_left, col_right = st.columns([7, 3])
+        if selected_investor not in df.columns:
+            st.error(f"선택한 투자자({selected_investor}) 컬럼을 데이터에서 찾을 수 없습니다.")
+            st.stop()
 
-    with col_left:
-        st.markdown(
-            f"<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 10px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
-            f"<span>📅</span> 일별 추이 (선택한 투자자: {selected_investor})"
-            f"</div>",
-            unsafe_allow_html=True
+        # 메인 레이아웃 분할: 좌측(차트 및 일별 테이블, 70%), 우측(기간합계 요약 테이블, 30%)
+        col_left, col_right = st.columns([7, 3])
+
+        with col_left:
+            st.markdown(
+                f"<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 10px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
+                f"<span>📅</span> 일별 추이 (선택한 투자자: {selected_investor})"
+                f"</div>",
+                unsafe_allow_html=True
+            )
+
+            # Plotly 이중 Y축 차트
+            fig = make_subplots(specs=[[{"secondary_y": True}]])
+
+            # 1. 순매수 거래대금 (우측 Y축, 막대)
+            colors = np.where(df[selected_investor] >= 0, '#EF553B', '#636EFA') # 양수: 빨강, 음수: 파랑
+
+            fig.add_trace(
+                go.Bar(
+                    x=df.index.strftime('%Y-%m-%d'),
+                    y=df[selected_investor],
+                    name=f"{selected_investor} 순매수 (억원)",
+                    marker_color=colors,
+                    opacity=0.8,
+                    hovertemplate='%{x} 순매수: %{y:.2f} 억원<extra></extra>'
+                ),
+                secondary_y=True
+            )
+
+            # 2. 주가 (좌측 Y축, 꺾은선)
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index.strftime('%Y-%m-%d'),
+                    y=df['주가'],
+                    name="주가 (종가)",
+                    mode='lines+markers',
+                    line=dict(color='#2CA02C', width=2),
+                    marker=dict(size=6),
+                    hovertemplate='%{x} 주가: %{y:,.0f} 원<extra></extra>'
+                ),
+                secondary_y=False
+            )
+
+            # 고대비 Tailwind Slate 다크 테마 레이아웃
+            fig.update_layout(
+                template="plotly_dark",
+                paper_bgcolor=STANDARD_CHART_THEME['paper_bgcolor'],
+                plot_bgcolor=STANDARD_CHART_THEME['plot_bgcolor'],
+                title=dict(
+                    text=f"<b>{selected_name} 주가 및 {selected_investor} 순매수 거래대금 추이</b>",
+                    font=dict(color="#F8FAFC", size=15),
+                    x=0.5,
+                    xanchor="center"
+                ),
+                hovermode="x unified",
+                legend=dict(
+                    orientation="h",
+                    yanchor="bottom",
+                    y=1.02,
+                    xanchor="center",
+                    x=0.5,
+                    bgcolor="rgba(30, 41, 59, 0.85)",
+                    bordercolor="#334155",
+                    borderwidth=1,
+                    font=dict(color="#F8FAFC", size=11)
+                ),
+                margin=dict(l=20, r=20, t=80, b=20),
+                height=450
+            )
+
+            fig.update_xaxes(title_text="날짜", type='category', tickangle=-45, gridcolor="#334155", linecolor="#475569", tickfont=dict(color="#cbd5e1"))
+            fig.update_yaxes(title_text="주가 (원)", tickformat=",.0f", secondary_y=False, gridcolor="#334155", linecolor="#475569", tickfont=dict(color="#cbd5e1"))
+            fig.update_yaxes(title_text="순매수 거래대금 (억원)", secondary_y=True, showgrid=False, linecolor="#475569", tickfont=dict(color="#cbd5e1"))
+
+            st.plotly_chart(fig, use_container_width=True)
+
+            # 일별 데이터 상세 테이블
+            st.markdown(
+                "<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 14px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
+                "<span>📝</span> 일별 데이터 상세"
+                "</div>",
+                unsafe_allow_html=True
+            )
+            df_display = df[['주가', selected_investor]].copy()
+            df_display.rename(columns={selected_investor: f'{selected_investor} 순매수 (억원)'}, inplace=True)
+            df_display.index = df_display.index.strftime('%Y-%m-%d')
+
+            styled_display = df_display.sort_index(ascending=False).style.format({
+                '주가': '{:,.0f}',
+                f'{selected_investor} 순매수 (억원)': '{:.2f}'
+            })
+            st.dataframe(styled_display, use_container_width=True)
+
+        with col_right:
+            st.markdown(
+                f"<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 10px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
+                f"<span>💰</span> {selected_period} 기간합계 요약"
+                f"</div>",
+                unsafe_allow_html=True
+            )
+            st.write(f"조회 기간: `{start_date[:4]}-{start_date[4:6]}-{start_date[6:]}` ~ `{end_date[:4]}-{end_date[4:6]}-{end_date[6:]}`")
+
+            # 기간 합계 연산
+            투자자_목록 = ["금융투자", "보험", "투신", "사모", "은행", "기타금융", "연기금", "투신+사모+연기금", "기관합계", "개인", "외국인", "기타법인", "기타외국인", "전체"]
+            exist_investors = [inv for inv in 투자자_목록 if inv in df.columns]
+
+            sum_series = df[exist_investors].sum()
+            df_summary = pd.DataFrame({
+                '투자자 구분': sum_series.index,
+                '순매수 합계 (억원)': sum_series.values
+            })
+
+            def highlight_rows(row):
+                val = row['투자자 구분']
+                if val in ["외국인", "개인", "기관합계", "투신+사모+연기금", "전체"]:
+                    return ['font-weight: bold; color: #8AB4F8;'] * len(row)
+                return [''] * len(row)
+
+            styled_summary = df_summary.style.apply(highlight_rows, axis=1).format({
+                '순매수 합계 (억원)': '{:.2f}'
+            })
+
+            st.dataframe(styled_summary, use_container_width=True, height=500, hide_index=True)
+            st.info("💡 모든 값은 억원 단위이며, 양수(+)는 순매수, 음수(-)는 순매도를 의미합니다.")
+
+    else:
+        st.warning("데이터가 비어 있습니다. 기간 설정 또는 종목을 변경해 다시 시도하세요.")
+
+with tab_majors:
+    st.markdown(
+        "<div style='font-size: 1.20rem; font-weight: 700; color: #8AB4F8; margin: 10px 0 6px 0; display: flex; align-items: center; gap: 8px;'>"
+        "<span>🏛️</span> 메이저 수급 누적 현황 (1일 / 3일 / 5일 누적)"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    cap_label = f"{min_mkt_cap_eok:,}억 원 이상" if min_mkt_cap_eok > 0 else "제한 없음"
+    turn_label = f"{min_turnover_5d_eok:,}억 원 이상" if min_turnover_5d_eok > 0 else "제한 없음"
+    st.caption(
+        f"적용 필터 — 시장: **{market_choice}** | 대상 범위: **{selected_scope}** | "
+        f"최소 시가총액: **{cap_label}** | 최소 5일 평균 거래대금: **{turn_label}**"
+    )
+
+    col_m_date, col_m_btn = st.columns([3, 1], vertical_alignment="bottom")
+    with col_m_date:
+        default_bday = datetime.datetime.strptime(get_latest_expected_trading_day(), "%Y-%m-%d").date()
+        majors_date = st.date_input("조회 기준일", value=default_bday, key="majors_target_date")
+        majors_date_str = majors_date.strftime("%Y%m%d")
+        actual_majors_date_fmt = get_latest_expected_trading_day(majors_date_str)
+    with col_m_btn:
+        run_majors_btn = st.button("🔍 수급 현황 조회", type="primary", use_container_width=True, key="btn_run_majors")
+
+    if not is_krx_trading_day(majors_date_str):
+        st.info(
+            f"💡 선택하신 기준일({majors_date.strftime('%Y-%m-%d')})은 휴장일(주말/공휴일)입니다. "
+            f"가장 최근 거래일인 **{actual_majors_date_fmt}** 기준으로 자동 보정하여 조회합니다."
         )
 
-        # Plotly 이중 Y축 차트
-        fig = make_subplots(specs=[[{"secondary_y": True}]])
+    if run_majors_btn:
+        progress_bar = st.progress(0, text="메이저 수급 현황 조회를 준비 중입니다...")
 
-        # 1. 순매수 거래대금 (우측 Y축, 막대)
-        colors = np.where(df[selected_investor] >= 0, '#EF553B', '#636EFA') # 양수: 빨강, 음수: 파랑
+        def _update_progress(ratio, msg):
+            progress_bar.progress(int(ratio * 100), text=msg)
 
-        fig.add_trace(
-            go.Bar(
-                x=df.index.strftime('%Y-%m-%d'),
-                y=df[selected_investor],
-                name=f"{selected_investor} 순매수 (억원)",
-                marker_color=colors,
-                opacity=0.8,
-                hovertemplate='%{x} 순매수: %{y:.2f} 억원<extra></extra>'
-            ),
-            secondary_y=True
+        sheets_dict, meta_info = fetch_majors_net_buying_tables(
+            target_date=majors_date_str,
+            market=selected_market,
+            scope=selected_scope,
+            min_market_cap_eok=min_mkt_cap_eok,
+            min_turnover_5d_eok=min_turnover_5d_eok,
+            progress_callback=_update_progress,
         )
+        progress_bar.empty()
 
-        # 2. 주가 (좌측 Y축, 꺾은선)
-        fig.add_trace(
-            go.Scatter(
-                x=df.index.strftime('%Y-%m-%d'),
-                y=df['주가'],
-                name="주가 (종가)",
-                mode='lines+markers',
-                line=dict(color='#2CA02C', width=2),
-                marker=dict(size=6),
-                hovertemplate='%{x} 주가: %{y:,.0f} 원<extra></extra>'
-            ),
-            secondary_y=False
-        )
+        if meta_info.get("error"):
+            st.error(meta_info["error"])
+        elif meta_info.get("warning"):
+            st.warning(meta_info["warning"])
+            st.session_state.pop("majors_sheets", None)
+        else:
+            excel_bytes = build_majors_net_buying_excel(sheets_dict)
+            st.session_state["majors_sheets"] = sheets_dict
+            st.session_state["majors_meta"] = {
+                **meta_info,
+                "market_choice": market_choice,
+                "scope": selected_scope,
+                "min_mkt_cap_eok": min_mkt_cap_eok,
+                "min_turnover_5d_eok": min_turnover_5d_eok,
+            }
+            st.session_state["majors_excel_bytes"] = excel_bytes
 
-        # 고대비 Tailwind Slate 다크 테마 레이아웃
-        fig.update_layout(
-            template="plotly_dark",
-            paper_bgcolor=STANDARD_CHART_THEME['paper_bgcolor'],
-            plot_bgcolor=STANDARD_CHART_THEME['plot_bgcolor'],
-            title=dict(
-                text=f"<b>{selected_name} 주가 및 {selected_investor} 순매수 거래대금 추이</b>",
-                font=dict(color="#F8FAFC", size=15),
-                x=0.5,
-                xanchor="center"
-            ),
-            hovermode="x unified",
-            legend=dict(
-                orientation="h",
-                yanchor="bottom",
-                y=1.02,
-                xanchor="center",
-                x=0.5,
-                bgcolor="rgba(30, 41, 59, 0.85)",
-                bordercolor="#334155",
-                borderwidth=1,
-                font=dict(color="#F8FAFC", size=11)
-            ),
-            margin=dict(l=20, r=20, t=80, b=20),
-            height=450
-        )
+    if "majors_sheets" in st.session_state and st.session_state["majors_sheets"]:
+        saved_sheets = st.session_state["majors_sheets"]
+        saved_meta = st.session_state["majors_meta"]
+        saved_excel = st.session_state["majors_excel_bytes"]
+        act_date_str = saved_meta["actual_date"]
+        excel_filename = f"MajorsNetBuying_{act_date_str}.xlsx"
 
-        fig.update_xaxes(title_text="날짜", type='category', tickangle=-45, gridcolor="#334155", linecolor="#475569", tickfont=dict(color="#cbd5e1"))
-        fig.update_yaxes(title_text="주가 (원)", tickformat=",.0f", secondary_y=False, gridcolor="#334155", linecolor="#475569", tickfont=dict(color="#cbd5e1"))
-        fig.update_yaxes(title_text="순매수 거래대금 (억원)", secondary_y=True, showgrid=False, linecolor="#475569", tickfont=dict(color="#cbd5e1"))
+        col_res_title, col_res_dl = st.columns([8, 2], vertical_alignment="bottom")
+        with col_res_title:
+            st.markdown(
+                f"<div style='font-size: 1.05rem; font-weight: 700; color: #E2E8F0; margin: 12px 0 4px 0;'>"
+                f"📋 조회 결과: 총 {saved_meta['stock_count']:,}개 종목 (기준일: {act_date_str})"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"시장: {saved_meta['market_choice']} | 범위: {saved_meta['scope']} | "
+                f"정렬: 시가총액(억) 내림차순 | 단위: 억 원 (수급 정수 반올림)"
+            )
+        with col_res_dl:
+            st.download_button(
+                label="📥 엑셀 파일 다운로드",
+                data=saved_excel,
+                file_name=excel_filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                help=f"다운로드 파일명: {excel_filename}",
+            )
 
-        st.plotly_chart(fig, use_container_width=True)
+        sub_tab_1d, sub_tab_3d, sub_tab_5d = st.tabs(["1일누적", "3일누적", "5일누적"])
+        period_ranges = saved_meta.get("period_ranges", {})
 
-        # 일별 데이터 상세 테이블
-        st.markdown(
-            "<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 14px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
-            "<span>📝</span> 일별 데이터 상세"
-            "</div>",
-            unsafe_allow_html=True
-        )
-        df_display = df[['주가', selected_investor]].copy()
-        df_display.rename(columns={selected_investor: f'{selected_investor} 순매수 (억원)'}, inplace=True)
-        df_display.index = df_display.index.strftime('%Y-%m-%d')
+        def _render_majors_df(df_sheet: pd.DataFrame, range_txt: str):
+            if range_txt:
+                st.caption(f"🗓️ 집계 기간: `{range_txt}` | 양매수여부(`O`): 해당 기간 외국인 > 0 및 기관 > 0")
+            if df_sheet is None or df_sheet.empty:
+                st.info("표시할 데이터가 없습니다.")
+                return
 
-        styled_display = df_display.sort_index(ascending=False).style.format({
-            '주가': '{:,.0f}',
-            f'{selected_investor} 순매수 (억원)': '{:.2f}'
-        })
-        st.dataframe(styled_display, use_container_width=True)
+            fmt_map = {
+                "시가총액(억)": "{:,.1f}",
+                "20일 평균거래대금(억)": "{:,.1f}",
+                "기간 평균거래대금(억)": "{:,.1f}",
+                "외국인": "{:,.0f}",
+                "개인": "{:,.0f}",
+                "기관": "{:,.0f}",
+                "연기금(A)": "{:,.0f}",
+                "투신(B)": "{:,.0f}",
+                "사모펀드(C)": "{:,.0f}",
+                "금융투자": "{:,.0f}",
+                "A+B+C": "{:,.0f}",
+            }
 
-    with col_right:
-        st.markdown(
-            f"<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 10px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
-            f"<span>💰</span> {selected_period} 기간합계 요약"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-        st.write(f"조회 기간: `{start_date[:4]}-{start_date[4:6]}-{start_date[6:]}` ~ `{end_date[:4]}-{end_date[4:6]}-{end_date[6:]}`")
+            def _style_dual(val):
+                if val == "O":
+                    return "color: #38bdf8; font-weight: 700;"
+                return "color: #94a3b8;"
 
-        # 기간 합계 연산
-        투자자_목록 = ["금융투자", "보험", "투신", "사모", "은행", "기타금융", "연기금", "기관합계", "개인", "외국인", "기타법인", "기타외국인", "전체"]
-        exist_investors = [inv for inv in 투자자_목록 if inv in df.columns]
+            styled = (
+                df_sheet.style
+                .format(fmt_map)
+                .map(_style_dual, subset=["양매수여부"])
+            )
+            st.dataframe(styled, use_container_width=True, height=560, hide_index=True)
 
-        sum_series = df[exist_investors].sum()
-        df_summary = pd.DataFrame({
-            '투자자 구분': sum_series.index,
-            '순매수 합계 (억원)': sum_series.values
-        })
-
-        def highlight_rows(row):
-            val = row['투자자 구분']
-            if val in ["외국인", "개인", "기관합계", "전체"]:
-                return ['font-weight: bold; color: #8AB4F8;'] * len(row)
-            return [''] * len(row)
-
-        styled_summary = df_summary.style.apply(highlight_rows, axis=1).format({
-            '순매수 합계 (억원)': '{:.2f}'
-        })
-
-        st.dataframe(styled_summary, use_container_width=True, height=500, hide_index=True)
-        st.info("💡 모든 값은 억원 단위이며, 양수(+)는 순매수, 음수(-)는 순매도를 의미합니다.")
-
-else:
-    st.warning("데이터가 비어 있습니다. 기간 설정 또는 종목을 변경해 다시 시도하세요.")
+        with sub_tab_1d:
+            _render_majors_df(saved_sheets.get("1일누적"), period_ranges.get("1일누적", ""))
+        with sub_tab_3d:
+            _render_majors_df(saved_sheets.get("3일누적"), period_ranges.get("3일누적", ""))
+        with sub_tab_5d:
+            _render_majors_df(saved_sheets.get("5일누적"), period_ranges.get("5일누적", ""))
+    else:
+        st.info("💡 좌측 사이드바에서 시장·대상 범위·시가총액·거래대금 필터를 선택한 후 **[🔍 수급 현황 조회]** 버튼을 눌러주세요.")
 
 st.markdown("---")
 st.markdown("<div style='text-align: center; color: #64748b; font-size: 0.8rem; margin-top: 8px; margin-bottom: 24px; line-height: 1.6;'>⚠️ 본 서비스에서 제공하는 모든 정보는 투자 참고용이며, 투자의 최종 결정과 책임은 투자자 본인에게 있습니다.</div>", unsafe_allow_html=True)

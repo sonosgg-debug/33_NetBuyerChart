@@ -472,6 +472,11 @@ def fetch_and_process_data(start_date: str, end_date: str, ticker: str):
         if exist_cols and "기관합계" not in df_trading.columns:
             df_trading["기관합계"] = df_trading[exist_cols].sum(axis=1)
 
+        # 투신+사모+연기금 합산 컬럼 생성
+        abc_cols = [c for c in ["투신", "사모", "연기금"] if c in df_trading.columns]
+        if abc_cols:
+            df_trading["투신+사모+연기금"] = df_trading[abc_cols].sum(axis=1)
+
         # 원 -> 억원 단위 변환
         for col in df_trading.columns:
             df_trading[col] = df_trading[col] / 100_000_000.0
@@ -483,3 +488,492 @@ def fetch_and_process_data(start_date: str, end_date: str, ticker: str):
         return df_combined, info_msg, None
     except Exception as e:
         return pd.DataFrame(), None, f"데이터 처리 중 오류가 발생했습니다: {e}"
+
+
+# -----------------------------------------------------------------------------
+# 9. 메이저 수급 누적 현황 (1일 / 3일 / 5일) 조회 및 엑셀 생성
+# -----------------------------------------------------------------------------
+MAJORS_EXCEL_COLUMNS = [
+    "종목코드",
+    "종목명",
+    "시장",
+    "시가총액(억)",
+    "20일 평균거래대금(억)",
+    "기간 평균거래대금(억)",
+    "외국인",
+    "개인",
+    "기관",
+    "연기금(A)",
+    "투신(B)",
+    "사모펀드(C)",
+    "금융투자",
+    "A+B+C",
+    "양매수여부",
+]
+
+MAJORS_INVESTOR_SPECS = [
+    ("외국인", "외국인"),
+    ("개인", "개인"),
+    ("기관합계", "기관"),
+    ("연기금", "연기금(A)"),
+    ("투신", "투신(B)"),
+    ("사모", "사모펀드(C)"),
+    ("금융투자", "금융투자"),
+]
+
+
+def get_historical_business_days(target_date: str, days_needed: int) -> list:
+    """기준일(YYYYMMDD)을 포함하여 과거로 N개의 실제 KRX 영업일 리스트(오름차순) 반환"""
+    clean_date = str(target_date).replace("-", "").strip()
+    dt = datetime.datetime.strptime(clean_date, "%Y%m%d").date()
+    days = []
+    for _ in range(max(days_needed * 3, 60)):
+        d_str = dt.strftime("%Y%m%d")
+        if is_krx_trading_day(d_str):
+            days.append(d_str)
+            if len(days) >= days_needed:
+                break
+        dt -= datetime.timedelta(days=1)
+    days.sort()
+    return days
+
+
+def fetch_market_cap_from_db(date_str: str, market: str = "ALL"):
+    """SQLite 캐시 DB에서 특정 일자의 전종목 시가총액/거래대금/종목명 즉시 조회"""
+    db_path = get_krx_db_path()
+    if not db_path.exists():
+        return None
+
+    clean_date = str(date_str).replace("-", "").strip()
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        if market in ["KOSPI", "KOSDAQ"]:
+            query = """
+            SELECT ticker, name as 종목명, close as 종가, market_cap as 시가총액,
+                   trading_volume as 거래량, trading_value as 거래대금, shares as 상장주식수, market
+            FROM stock_daily_market
+            WHERE date = ? AND market = ?
+            """
+            params = (clean_date, market)
+        else:
+            query = """
+            SELECT ticker, name as 종목명, close as 종가, market_cap as 시가총액,
+                   trading_volume as 거래량, trading_value as 거래대금, shares as 상장주식수, market
+            FROM stock_daily_market
+            WHERE date = ?
+            """
+            params = (clean_date,)
+
+        df = pd.read_sql_query(query, conn, params=params)
+        conn.close()
+
+        if not df.empty:
+            df["ticker"] = df["ticker"].astype(str).str.zfill(6)
+            df.set_index("ticker", inplace=True)
+            return df
+    except Exception as e:
+        print(f"[DB Error] fetch_market_cap_from_db({clean_date}): {e}")
+    return None
+
+
+def fetch_market_cap_with_cache(date_str: str, market: str = "ALL", need_names: bool = False) -> pd.DataFrame:
+    """
+    특정 날짜의 시장 전체 종목 시가총액/거래대금 조회
+    1순위: SQLite 캐시 DB (krx_market_cache.db)
+    2순위: 로컬 pkl 캐시
+    3순위: PyKRX 직접 호출
+    """
+    clean_date = get_latest_expected_trading_day(date_str).replace("-", "")
+
+    # 1. SQLite 캐시 DB 우선 조회
+    df_db = fetch_market_cap_from_db(clean_date, market=market)
+    if df_db is not None and not df_db.empty:
+        return df_db
+
+    # 2. 로컬 pkl 캐시 확인
+    cache_path = CACHE_DIR / f"mkt_cap_{market}_{clean_date}.pkl"
+    today_str = datetime.datetime.now().strftime("%Y%m%d")
+    is_live = (clean_date >= today_str)
+
+    if not is_live and cache_path.exists():
+        try:
+            with open(cache_path, "rb") as f:
+                cached = pickle.load(f)
+            if isinstance(cached, pd.DataFrame) and not cached.empty:
+                if (not need_names) or ("종목명" in cached.columns and "market" in cached.columns):
+                    return cached
+        except Exception:
+            pass
+
+    # 3. PyKRX 폴백
+    setup_krx_auth()
+    try:
+        from pykrx import stock
+        time.sleep(0.25)
+        if market in ["KOSPI", "KOSDAQ"]:
+            df = stock.get_market_cap_by_ticker(clean_date, market=market)
+            if not df.empty:
+                df.index = df.index.astype(str).str.zfill(6)
+                df["market"] = market
+        else:
+            df_ks = stock.get_market_cap_by_ticker(clean_date, market="KOSPI")
+            time.sleep(0.2)
+            df_kq = stock.get_market_cap_by_ticker(clean_date, market="KOSDAQ")
+            parts = []
+            if df_ks is not None and not df_ks.empty:
+                df_ks.index = df_ks.index.astype(str).str.zfill(6)
+                df_ks["market"] = "KOSPI"
+                parts.append(df_ks)
+            if df_kq is not None and not df_kq.empty:
+                df_kq.index = df_kq.index.astype(str).str.zfill(6)
+                df_kq["market"] = "KOSDAQ"
+                parts.append(df_kq)
+            df = pd.concat(parts) if parts else pd.DataFrame()
+
+        if not df.empty and need_names:
+            tickers_ref = load_stock_tickers()
+            if not tickers_ref.empty and "종목" in tickers_ref.columns:
+                name_map = tickers_ref["종목"].to_dict()
+                df["종목명"] = [name_map.get(t, stock.get_market_ticker_name(t) or "") for t in df.index]
+            else:
+                df["종목명"] = [stock.get_market_ticker_name(t) or "" for t in df.index]
+
+        if not is_live and not df.empty:
+            try:
+                with open(cache_path, "wb") as f:
+                    pickle.dump(df, f)
+            except Exception:
+                pass
+        return df
+    except Exception as e:
+        print(f"[MarketCap] PyKRX fetch notice ({clean_date}, {market}): {e}")
+        return pd.DataFrame()
+
+
+def fetch_investor_net_purchases_by_period(
+    start_date: str,
+    end_date: str,
+    market: str = "ALL",
+    investor: str = "외국인",
+) -> pd.DataFrame:
+    """
+    특정 기간(start_date ~ end_date) 동안 지정 투자자의 전종목 순매수 거래대금 조회 (로컬 pkl 캐시 지원)
+    """
+    start_clean = str(start_date).replace("-", "").strip()
+    end_clean = str(end_date).replace("-", "").strip()
+
+    cache_path = CACHE_DIR / f"net_buy_{investor}_{market}_{start_clean}_{end_clean}.pkl"
+    today_str = datetime.datetime.now().strftime("%Y%m%d")
+    is_live = (end_clean >= today_str)
+
+    if not is_live and cache_path.exists():
+        try:
+            with open(cache_path, "rb") as f:
+                cached = pickle.load(f)
+            if isinstance(cached, pd.DataFrame) and not cached.empty:
+                return cached
+        except Exception:
+            pass
+
+    setup_krx_auth()
+    try:
+        from pykrx import stock
+        time.sleep(0.25)
+        df = stock.get_market_net_purchases_of_equities_by_ticker(
+            start_clean, end_clean, market=market, investor=investor
+        )
+        if df is not None and not df.empty:
+            df.index = df.index.astype(str).str.zfill(6)
+            if not is_live:
+                try:
+                    with open(cache_path, "wb") as f:
+                        pickle.dump(df, f)
+                except Exception:
+                    pass
+            return df
+    except Exception as e:
+        print(f"[NetBuy] PyKRX fetch notice ({investor}, {market}, {start_clean}~{end_clean}): {e}")
+    return pd.DataFrame()
+
+
+def fetch_majors_net_buying_tables(
+    target_date: str,
+    market: str = "ALL",
+    scope: str = "시총 상위 500 (확장 모드)",
+    min_market_cap_eok: int = 5000,
+    min_turnover_5d_eok: int = 100,
+    progress_callback=None,
+):
+    """
+    사이드바 필터 조건에 맞춰 1일누적 / 3일누적 / 5일누적 메이저 수급 테이블을 생성합니다.
+    반환: (sheets_dict, meta_dict)
+    """
+    def _report(ratio: float, msg: str):
+        if progress_callback:
+            try:
+                progress_callback(min(max(ratio, 0.0), 1.0), msg)
+            except Exception:
+                pass
+
+    actual_date_fmt = get_latest_expected_trading_day(target_date)
+    actual_date = actual_date_fmt.replace("-", "")
+    _report(0.05, f"기준일({actual_date_fmt}) 시가총액 및 시장 데이터를 로드 중입니다...")
+
+    df_base = fetch_market_cap_with_cache(actual_date, market=market, need_names=True)
+    if df_base is None or df_base.empty:
+        return {}, {
+            "actual_date": actual_date_fmt,
+            "error": f"기준일({actual_date_fmt})의 시장(시가총액) 데이터를 가져오지 못했습니다.",
+        }
+
+    # 시장 컬럼 보정
+    if "market" not in df_base.columns:
+        df_base["market"] = market if market in ["KOSPI", "KOSDAQ"] else "기타"
+    df_base["market"] = df_base["market"].replace({"코스피": "KOSPI", "코스닥": "KOSDAQ"})
+
+    # 1. 대상 범위 (Scope) 필터링
+    if ("200" in scope) and ("코스피" not in scope):
+        df_filtered = df_base.sort_values(by="시가총액", ascending=False).head(200).copy()
+    elif "500" in scope:
+        df_filtered = df_base.sort_values(by="시가총액", ascending=False).head(500).copy()
+    elif "코스피 200" in scope or "150" in scope:
+        if market == "KOSPI":
+            df_filtered = df_base.sort_values(by="시가총액", ascending=False).head(200).copy()
+        elif market == "KOSDAQ":
+            df_filtered = df_base.sort_values(by="시가총액", ascending=False).head(150).copy()
+        else:
+            df_ks = df_base[df_base["market"] == "KOSPI"].sort_values(by="시가총액", ascending=False).head(200)
+            df_kq = df_base[df_base["market"] == "KOSDAQ"].sort_values(by="시가총액", ascending=False).head(150)
+            df_filtered = pd.concat([df_ks, df_kq]).copy() if (not df_ks.empty or not df_kq.empty) else df_base.sort_values(by="시가총액", ascending=False).head(350).copy()
+    else:
+        df_filtered = df_base.copy()
+
+    # 2. 최소 시가총액 필터링
+    min_cap_krw = float(min_market_cap_eok) * 100_000_000.0
+    if min_cap_krw > 0:
+        df_filtered = df_filtered[df_filtered["시가총액"] >= min_cap_krw].copy()
+
+    if df_filtered.empty:
+        return {}, {
+            "actual_date": actual_date_fmt,
+            "stock_count": 0,
+            "warning": "선택하신 시가총액 및 대상 범위 조건을 만족하는 종목이 없습니다.",
+        }
+
+    # 3. 최근 20영업일 거래대금 수집 (20일 평균, 5일 평균 필터 및 1일/3일/5일 기간 평균거래대금 산출)
+    recent_20_days = get_historical_business_days(actual_date, 20)
+    turnover_by_date = {}
+    for idx_d, d_str in enumerate(recent_20_days):
+        _report(0.08 + 0.22 * ((idx_d + 1) / max(len(recent_20_days), 1)), f"거래대금 데이터 수집 중 ({idx_d + 1}/{len(recent_20_days)}일: {d_str})...")
+        if d_str == actual_date:
+            df_cap_d = df_base
+        else:
+            df_cap_d = fetch_market_cap_with_cache(d_str, market=market, need_names=False)
+        if df_cap_d is not None and not df_cap_d.empty and "거래대금" in df_cap_d.columns:
+            turnover_by_date[d_str] = df_cap_d["거래대금"]
+
+    def _calc_avg_turnover_krw(days_slice):
+        series_list = [turnover_by_date[d] for d in days_slice if d in turnover_by_date]
+        if not series_list:
+            return pd.Series(dtype=float)
+        return pd.concat(series_list, axis=1).mean(axis=1)
+
+    avg_20d_krw = _calc_avg_turnover_krw(recent_20_days)
+    avg_5d_krw = _calc_avg_turnover_krw(recent_20_days[-5:])
+    avg_3d_krw = _calc_avg_turnover_krw(recent_20_days[-3:])
+    avg_1d_krw = _calc_avg_turnover_krw(recent_20_days[-1:])
+
+    # 최소 5일 평균 거래대금 필터링
+    min_turnover_krw = float(min_turnover_5d_eok) * 100_000_000.0
+    if min_turnover_krw > 0 and not avg_5d_krw.empty:
+        valid_tickers = avg_5d_krw[avg_5d_krw >= min_turnover_krw].index
+        df_filtered = df_filtered[df_filtered.index.isin(valid_tickers)].copy()
+
+    if df_filtered.empty:
+        return {}, {
+            "actual_date": actual_date_fmt,
+            "stock_count": 0,
+            "warning": "선택하신 최소 5일 평균 거래대금 조건을 만족하는 종목이 없습니다.",
+        }
+
+    # 시가총액(억) 내림차순 정렬
+    df_filtered = df_filtered.sort_values(by="시가총액", ascending=False).copy()
+    target_tickers = df_filtered.index
+
+    # 종목명 보정
+    if "종목명" not in df_filtered.columns:
+        tickers_ref = load_stock_tickers()
+        name_map = tickers_ref["종목"].to_dict() if (not tickers_ref.empty and "종목" in tickers_ref.columns) else {}
+        df_filtered["종목명"] = [name_map.get(t, "") for t in target_tickers]
+
+    # 4. 1일누적 / 3일누적 / 5일누적 시트별 투자자 순매수 수집 및 조립
+    period_specs = [
+        ("1일누적", 1, avg_1d_krw),
+        ("3일누적", 3, avg_3d_krw),
+        ("5일누적", 5, avg_5d_krw),
+    ]
+    total_calls = len(period_specs) * len(MAJORS_INVESTOR_SPECS)
+    call_idx = 0
+    sheets_dict = {}
+    period_ranges = {}
+
+    for sheet_name, n_days, period_turnover_krw in period_specs:
+        days_slice = recent_20_days[-n_days:] if len(recent_20_days) >= n_days else recent_20_days
+        start_d = days_slice[0]
+        end_d = days_slice[-1]
+        period_ranges[sheet_name] = f"{start_d[:4]}-{start_d[4:6]}-{start_d[6:]} ~ {end_d[:4]}-{end_d[4:6]}-{end_d[6:]}"
+
+        raw_inv = {}
+        for pykrx_inv, col_label in MAJORS_INVESTOR_SPECS:
+            call_idx += 1
+            _report(
+                0.30 + 0.65 * (call_idx / total_calls),
+                f"[{sheet_name}] {col_label} 수급 데이터 조회 중 ({call_idx}/{total_calls})...",
+            )
+            df_inv = fetch_investor_net_purchases_by_period(start_d, end_d, market=market, investor=pykrx_inv)
+            if df_inv is not None and not df_inv.empty and "순매수거래대금" in df_inv.columns:
+                raw_inv[col_label] = df_inv["순매수거래대금"].reindex(target_tickers).fillna(0.0)
+            else:
+                raw_inv[col_label] = pd.Series(0.0, index=target_tickers)
+
+        out = pd.DataFrame(index=target_tickers)
+        out["종목코드"] = target_tickers.astype(str)
+        out["종목명"] = df_filtered["종목명"].values
+        out["시장"] = df_filtered["market"].values
+        out["시가총액(억)"] = (df_filtered["시가총액"] / 100_000_000.0).round(1)
+        out["20일 평균거래대금(억)"] = (avg_20d_krw.reindex(target_tickers).fillna(0.0) / 100_000_000.0).round(1)
+        out["기간 평균거래대금(억)"] = (period_turnover_krw.reindex(target_tickers).fillna(0.0) / 100_000_000.0).round(1)
+
+        # 투자자별 순매수 (억 원, 정수 반올림)
+        for _, col_label in MAJORS_INVESTOR_SPECS:
+            out[col_label] = (raw_inv[col_label] / 100_000_000.0).round(0).astype("int64")
+
+        # A+B+C = 연기금(A) + 투신(B) + 사모펀드(C) (원 단위 합산 후 억 원 정수 반올림)
+        abc_raw = raw_inv["연기금(A)"] + raw_inv["투신(B)"] + raw_inv["사모펀드(C)"]
+        out["A+B+C"] = (abc_raw / 100_000_000.0).round(0).astype("int64")
+
+        # 양매수여부: 해당 기간 외국인 > 0 AND 기관 > 0 -> O / X
+        dual_mask = (raw_inv["외국인"] > 0) & (raw_inv["기관"] > 0)
+        out["양매수여부"] = dual_mask.map(lambda x: "O" if x else "X")
+
+        sheets_dict[sheet_name] = out[MAJORS_EXCEL_COLUMNS].reset_index(drop=True)
+
+    _report(1.0, "수급 현황 집계 완료!")
+    meta = {
+        "actual_date": actual_date_fmt,
+        "stock_count": len(df_filtered),
+        "turnover_days_loaded": len(turnover_by_date),
+        "period_ranges": period_ranges,
+    }
+    return sheets_dict, meta
+
+
+def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
+    """
+    MajorsNetBuying_YYYY-MM-DD.xlsx 템플릿 서식과 동일하게 3개 시트(1일누적/3일누적/5일누적) 엑셀 바이트 생성
+    """
+    import io
+    from openpyxl.styles import PatternFill, Font, Alignment
+    from openpyxl.utils import get_column_letter
+
+    buf = io.BytesIO()
+
+    # 헤더 색상 매핑 (MajorsNetBuying_YYYY-MM-DD.xlsx 템플릿 기준)
+    fill_navy = PatternFill(start_color="2F5597", end_color="2F5597", fill_type="solid")
+    fill_green = PatternFill(start_color="70AD47", end_color="70AD47", fill_type="solid")
+    fill_amber = PatternFill(start_color="FFC000", end_color="FFC000", fill_type="solid")
+    fill_dark_green = PatternFill(start_color="548235", end_color="548235", fill_type="solid")
+
+    font_header_white = Font(name="Malgun Gothic", size=10, bold=True, color="FFFFFF")
+    font_header_black = Font(name="Malgun Gothic", size=10, bold=True, color="000000")
+    font_data = Font(name="맑은 고딕", size=10)
+
+    align_center = Alignment(horizontal="center", vertical="center")
+    align_left = Alignment(horizontal="left", vertical="center")
+    align_right = Alignment(horizontal="right", vertical="center")
+
+    col_min_widths = {
+        "종목코드": 12.0,
+        "종목명": 18.0,
+        "시장": 12.0,
+        "시가총액(억)": 15.0,
+        "20일 평균거래대금(억)": 22.0,
+        "기간 평균거래대금(억)": 22.0,
+        "외국인": 12.0,
+        "개인": 12.0,
+        "기관": 12.0,
+        "연기금(A)": 12.0,
+        "투신(B)": 12.0,
+        "사모펀드(C)": 13.0,
+        "금융투자": 12.0,
+        "A+B+C": 12.0,
+        "양매수여부": 13.0,
+    }
+
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for sheet_name in ["1일누적", "3일누적", "5일누적"]:
+            df_sheet = sheets_dict.get(sheet_name)
+            if df_sheet is None:
+                df_sheet = pd.DataFrame(columns=MAJORS_EXCEL_COLUMNS)
+            df_sheet.to_excel(writer, sheet_name=sheet_name, index=False)
+
+            ws = writer.sheets[sheet_name]
+            max_row = ws.max_row
+            max_col = ws.max_column
+
+            # 자동 필터
+            ws.auto_filter.ref = f"A1:{get_column_letter(max_col)}{max_row}"
+
+            # 1행 헤더 스타일
+            headers = [str(ws.cell(row=1, column=c).value or "").strip() for c in range(1, max_col + 1)]
+            for col_idx, h_name in enumerate(headers, 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.alignment = align_center
+                if h_name in ["외국인", "개인", "기관"]:
+                    cell.fill = fill_green
+                    cell.font = font_header_black
+                elif h_name in ["연기금(A)", "투신(B)", "사모펀드(C)", "금융투자"]:
+                    cell.fill = fill_amber
+                    cell.font = font_header_black
+                elif h_name == "A+B+C":
+                    cell.fill = fill_dark_green
+                    cell.font = font_header_white
+                else:
+                    cell.fill = fill_navy
+                    cell.font = font_header_white
+
+            # 데이터 셀 스타일 및 서식
+            for row_idx in range(2, max_row + 1):
+                for col_idx, h_name in enumerate(headers, 1):
+                    cell = ws.cell(row=row_idx, column=col_idx)
+                    cell.font = font_data
+                    if h_name == "종목코드":
+                        code_val = str(cell.value or "").strip()
+                        if code_val.isdigit():
+                            cell.value = code_val.zfill(6)
+                        cell.number_format = "@"
+                        cell.alignment = align_center
+                    elif h_name == "종목명":
+                        cell.alignment = align_left
+                    elif h_name in ["시장", "양매수여부"]:
+                        cell.alignment = align_center
+                    elif h_name in ["시가총액(억)", "20일 평균거래대금(억)", "기간 평균거래대금(억)"]:
+                        cell.number_format = "#,##0.0"
+                        cell.alignment = align_right
+                    else:
+                        cell.number_format = "#,##0"
+                        cell.alignment = align_right
+
+            # 열 너비 조절
+            for col_idx, h_name in enumerate(headers, 1):
+                col_letter = get_column_letter(col_idx)
+                max_len = 0
+                for row_idx in range(1, max_row + 1):
+                    val_str = str(ws.cell(row=row_idx, column=col_idx).value or "")
+                    byte_len = sum(2 if ord(ch) > 127 else 1 for ch in val_str)
+                    if byte_len > max_len:
+                        max_len = byte_len
+                min_w = col_min_widths.get(h_name, 12.0)
+                ws.column_dimensions[col_letter].width = max(min_w, max_len + 3)
+
+    return buf.getvalue()

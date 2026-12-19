@@ -7,3 +7,4 @@ python-dotenv
 pykrx>=1.2.0
 cryptography
 python-dateutil
+openpyxl>=3.1.0
