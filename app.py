@@ -548,7 +548,7 @@ with tab_single:
 with tab_majors:
     st.markdown(
         "<div style='font-size: 1.20rem; font-weight: 700; color: #8AB4F8; margin: 10px 0 6px 0; display: flex; align-items: center; gap: 8px;'>"
-        "<span>🏛️</span> 메이저 수급 누적 현황 (1일 / 3일 / 5일 누적)"
+        "<span>🏛️</span> 메이저 수급 누적 현황 (1일 / 3일 / 5일 / 20일 누적)"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -636,12 +636,12 @@ with tab_majors:
                 help=f"다운로드 파일명: {excel_filename}",
             )
 
-        sub_tab_1d, sub_tab_3d, sub_tab_5d = st.tabs(["1일누적", "3일누적", "5일누적"])
+        sub_tab_1d, sub_tab_3d, sub_tab_5d, sub_tab_20d = st.tabs(["1일누적", "3일누적", "5일누적", "20일누적"])
         period_ranges = saved_meta.get("period_ranges", {})
 
         def _render_majors_df(df_sheet: pd.DataFrame, range_txt: str):
             if range_txt:
-                st.caption(f"🗓️ 집계 기간: `{range_txt}` | 양매수여부(`O`): 해당 기간 외국인 > 0 및 기관 > 0")
+                st.caption(f"🗓️ 집계 기간: `{range_txt}` | 양매수여부(`O`): 해당 기간 외국인 > 0 및 사모펀드 > 0")
             if df_sheet is None or df_sheet.empty:
                 st.info("표시할 데이터가 없습니다.")
                 return
@@ -651,15 +651,16 @@ with tab_majors:
                 "20일 평균거래대금(억)": "{:,.0f}",
                 "기간 평균거래대금(억)": "{:,.0f}",
                 "외국인": "{:,.0f}",
-                "개인": "{:,.0f}",
+                "외국인 수급강도(%)": "{:,.2f}",
+                "외국인 수급지배력(%)": "{:,.2f}",
+                "외국인 ZScore": "{:,.2f}",
                 "기관": "{:,.0f}",
-                "연기금(A)": "{:,.0f}",
-                "투신(B)": "{:,.0f}",
-                "사모펀드(C)": "{:,.0f}",
-                "금융투자": "{:,.0f}",
-                "A+B+C": "{:,.0f}",
-                "수급지배력(%)": "{:,.2f}",
-                "ZScore": "{:,.2f}",
+                "연기금": "{:,.0f}",
+                "투신": "{:,.0f}",
+                "사모펀드": "{:,.0f}",
+                "사모 수급강도(%)": "{:,.2f}",
+                "사모 수급지배력(%)": "{:,.2f}",
+                "사모 ZScore": "{:,.2f}",
             }
 
             def _style_dual(val):
@@ -680,6 +681,8 @@ with tab_majors:
             _render_majors_df(saved_sheets.get("3일누적"), period_ranges.get("3일누적", ""))
         with sub_tab_5d:
             _render_majors_df(saved_sheets.get("5일누적"), period_ranges.get("5일누적", ""))
+        with sub_tab_20d:
+            _render_majors_df(saved_sheets.get("20일누적"), period_ranges.get("20일누적", ""))
     else:
         st.info("💡 좌측 사이드바에서 시장·대상 범위·시가총액·거래대금 필터를 선택한 후 **[🔍 수급 현황 조회]** 버튼을 눌러주세요.")
 

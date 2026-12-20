@@ -63,17 +63,18 @@ def get_krx_db_path() -> Path:
     if server_db.exists():
         return server_db
 
-    # 2) 로컬 PC 경로 (00 Bookmarks/data)
-    local_db = BASE_DIR.parent / "00 Bookmarks" / "data" / "krx_market_cache.db"
-    if local_db.exists():
-        return local_db
+    # 2) 로컬 PC 경로 (00 InvestingHub / 00 Bookmarks)
+    for hub_name in ("00 InvestingHub", "00 Bookmarks"):
+        local_db = BASE_DIR.parent / hub_name / "data" / "krx_market_cache.db"
+        if local_db.exists():
+            return local_db
 
     # 3) 앱 내부 data 폴더
     app_db = BASE_DIR / "data" / "krx_market_cache.db"
     if app_db.exists():
         return app_db
 
-    return local_db
+    return BASE_DIR.parent / "00 InvestingHub" / "data" / "krx_market_cache.db"
 
 def get_db_status() -> dict:
     """캐시 DB 연결 상태 및 최신 수집 일자 확인"""
@@ -492,8 +493,11 @@ def fetch_and_process_data(start_date: str, end_date: str, ticker: str):
 
 
 # -----------------------------------------------------------------------------
-# 9. 메이저 수급 누적 현황 (1일 / 3일 / 5일) 조회 및 엑셀 생성
+# 9. 메이저 수급 누적 현황 (1일 / 3일 / 5일 / 20일) 조회 및 엑셀 생성
 # -----------------------------------------------------------------------------
+MAJORS_SHEET_NAMES = ["1일누적", "3일누적", "5일누적", "20일누적"]
+
+# 내부 DataFrame / 웹 미리보기용 고유 컬럼명 (18개)
 MAJORS_EXCEL_COLUMNS = [
     "종목코드",
     "종목명",
@@ -502,26 +506,35 @@ MAJORS_EXCEL_COLUMNS = [
     "20일 평균거래대금(억)",
     "기간 평균거래대금(억)",
     "외국인",
-    "개인",
+    "외국인 수급강도(%)",
+    "외국인 수급지배력(%)",
+    "외국인 ZScore",
     "기관",
-    "연기금(A)",
-    "투신(B)",
-    "사모펀드(C)",
-    "금융투자",
-    "A+B+C",
-    "수급지배력(%)",
-    "ZScore",
+    "연기금",
+    "투신",
+    "사모펀드",
+    "사모 수급강도(%)",
+    "사모 수급지배력(%)",
+    "사모 ZScore",
     "양매수여부",
 ]
 
+# 엑셀 시트 1행 표시 헤더명 (MajorsNetBuying_YYYY-MM-DD.xlsx 양식 일치)
+MAJORS_EXCEL_HEADER_MAP = {
+    "외국인 수급강도(%)": "수급강도(%)",
+    "외국인 수급지배력(%)": "수급지배력(%)",
+    "외국인 ZScore": "ZScore",
+    "사모 수급강도(%)": "수급강도(%)",
+    "사모 수급지배력(%)": "수급지배력(%)",
+    "사모 ZScore": "ZScore",
+}
+
 MAJORS_INVESTOR_SPECS = [
     ("외국인", "외국인"),
-    ("개인", "개인"),
     ("기관합계", "기관"),
-    ("연기금", "연기금(A)"),
-    ("투신", "투신(B)"),
-    ("사모", "사모펀드(C)"),
-    ("금융투자", "금융투자"),
+    ("연기금", "연기금"),
+    ("투신", "투신"),
+    ("사모", "사모펀드"),
 ]
 
 
@@ -792,6 +805,7 @@ def fetch_majors_net_buying_tables(
     avg_3d_krw = _calc_avg_turnover_krw(recent_20_days[-3:])
     avg_1d_krw = _calc_avg_turnover_krw(recent_20_days[-1:])
 
+    sum_20d_krw = _calc_sum_turnover_krw(recent_20_days)
     sum_5d_krw = _calc_sum_turnover_krw(recent_20_days[-5:])
     sum_3d_krw = _calc_sum_turnover_krw(recent_20_days[-3:])
     sum_1d_krw = _calc_sum_turnover_krw(recent_20_days[-1:])
@@ -819,36 +833,41 @@ def fetch_majors_net_buying_tables(
         name_map = tickers_ref["종목"].to_dict() if (not tickers_ref.empty and "종목" in tickers_ref.columns) else {}
         df_filtered["종목명"] = [name_map.get(t, "") for t in target_tickers]
 
-    # 4. Z-Score 산출용 최근 20영업일 일별 A+B+C(연기금+투신+사모) 패널 구축
-    abc_panel_rows = {}
-    abc_investors = ["연기금", "투신", "사모"]
-    total_panel_steps = len(recent_20_days)
-    for idx_d, d_str in enumerate(recent_20_days):
+    # 4. Z-Score 산출용 최근 60영업일 일별 외국인 / 사모펀드 패널 구축 (방안 A)
+    # - 1일/3일/5일 누적: 최근 20영업일 분포 기준
+    # - 20일 누적: 최근 60영업일 내 20일 롤링 누적 분포 기준 (최대 41개 표본)
+    recent_60_days = get_historical_business_days(actual_date, 60)
+    frgn_panel_rows = {}
+    pef_panel_rows = {}
+    total_panel_steps = len(recent_60_days)
+    for idx_d, d_str in enumerate(recent_60_days):
         _report(
-            0.30 + 0.35 * ((idx_d + 1) / max(total_panel_steps, 1)),
-            f"A+B+C Z-Score 산출용 일별 수급 패널 구축 중 ({idx_d + 1}/{total_panel_steps}일: {d_str})...",
+            0.30 + 0.40 * ((idx_d + 1) / max(total_panel_steps, 1)),
+            f"외국인·사모 Z-Score 산출용 60일 패널 구축 중 ({idx_d + 1}/{total_panel_steps}일: {d_str})...",
         )
-        day_sum = pd.Series(0.0, index=target_tickers)
-        has_any = False
-        for inv_name in abc_investors:
-            df_day = fetch_investor_net_purchases_by_period(d_str, d_str, market=market, investor=inv_name)
-            if df_day is not None and not df_day.empty and "순매수거래대금" in df_day.columns:
-                day_sum = day_sum + df_day["순매수거래대금"].reindex(target_tickers).fillna(0.0)
-                has_any = True
-        if has_any:
-            abc_panel_rows[d_str] = day_sum
+        df_frgn_day = fetch_investor_net_purchases_by_period(d_str, d_str, market=market, investor="외국인")
+        if df_frgn_day is not None and not df_frgn_day.empty and "순매수거래대금" in df_frgn_day.columns:
+            frgn_panel_rows[d_str] = df_frgn_day["순매수거래대금"].reindex(target_tickers).fillna(0.0)
 
-    df_abc_panel = pd.DataFrame(abc_panel_rows).T.sort_index() if abc_panel_rows else pd.DataFrame(columns=target_tickers)
+        df_pef_day = fetch_investor_net_purchases_by_period(d_str, d_str, market=market, investor="사모")
+        if df_pef_day is not None and not df_pef_day.empty and "순매수거래대금" in df_pef_day.columns:
+            pef_panel_rows[d_str] = df_pef_day["순매수거래대금"].reindex(target_tickers).fillna(0.0)
 
-    def _calc_abc_zscore(n_days: int) -> pd.Series:
+    df_frgn_panel = pd.DataFrame(frgn_panel_rows).T.sort_index() if frgn_panel_rows else pd.DataFrame(columns=target_tickers)
+    df_pef_panel = pd.DataFrame(pef_panel_rows).T.sort_index() if pef_panel_rows else pd.DataFrame(columns=target_tickers)
+
+    def _calc_panel_zscore(df_panel: pd.DataFrame, n_days: int) -> pd.Series:
         """
-        A+B+C(연기금+투신+사모)의 Z-Score 산출
-        - n_days=1: 최근 20영업일 일별 순매수 분포 기준 당일 Z-Score (27번 앱 동일)
-        - n_days=3, 5: 최근 20영업일 내 N일 롤링 누적 합계 분포 기준 최신 누적 Z-Score
+        지정 패널의 N일 누적 Z-Score 산출
+        - n_days=1, 3, 5: 최근 20영업일 구간 내 N일 롤링 합계 분포 기준
+        - n_days=20: 최근 60영업일 구간 내 20일 롤링 합계 분포 기준 (방안 A)
         """
-        if df_abc_panel.empty or len(df_abc_panel) < max(5, n_days):
+        if df_panel.empty:
             return pd.Series(0.0, index=target_tickers)
-        rolled = df_abc_panel if n_days == 1 else df_abc_panel.rolling(window=n_days).sum().dropna(how="all")
+        sub_panel = df_panel.tail(20) if n_days < 20 else df_panel
+        if len(sub_panel) < max(5, n_days):
+            return pd.Series(0.0, index=target_tickers)
+        rolled = sub_panel if n_days == 1 else sub_panel.rolling(window=n_days).sum().dropna(how="all")
         if len(rolled) < 5:
             return pd.Series(0.0, index=target_tickers)
         means = rolled.mean(axis=0)
@@ -857,16 +876,18 @@ def fetch_majors_net_buying_tables(
         z = ((latest - means) / stds).reindex(target_tickers).replace([np.inf, -np.inf], np.nan).fillna(0.0)
         return z.round(2)
 
-    # 5. 1일누적 / 3일누적 / 5일누적 시트별 투자자 순매수 수집 및 조립
+    # 5. 1일누적 / 3일누적 / 5일누적 / 20일누적 시트별 투자자 순매수 수집 및 조립
     period_specs = [
         ("1일누적", 1, avg_1d_krw, sum_1d_krw),
         ("3일누적", 3, avg_3d_krw, sum_3d_krw),
         ("5일누적", 5, avg_5d_krw, sum_5d_krw),
+        ("20일누적", 20, avg_20d_krw, sum_20d_krw),
     ]
     total_calls = len(period_specs) * len(MAJORS_INVESTOR_SPECS)
     call_idx = 0
     sheets_dict = {}
     period_ranges = {}
+    mkt_cap_denom = df_filtered["시가총액"].replace(0, np.nan)
 
     for sheet_name, n_days, period_turnover_krw, period_sum_turnover_krw in period_specs:
         days_slice = recent_20_days[-n_days:] if len(recent_20_days) >= n_days else recent_20_days
@@ -878,7 +899,7 @@ def fetch_majors_net_buying_tables(
         for pykrx_inv, col_label in MAJORS_INVESTOR_SPECS:
             call_idx += 1
             _report(
-                0.65 + 0.30 * (call_idx / total_calls),
+                0.70 + 0.25 * (call_idx / total_calls),
                 f"[{sheet_name}] {col_label} 수급 데이터 조회 중 ({call_idx}/{total_calls})...",
             )
             df_inv = fetch_investor_net_purchases_by_period(start_d, end_d, market=market, investor=pykrx_inv)
@@ -899,20 +920,22 @@ def fetch_majors_net_buying_tables(
         for _, col_label in MAJORS_INVESTOR_SPECS:
             out[col_label] = (raw_inv[col_label] / 100_000_000.0).round(0).astype("int64")
 
-        # A+B+C = 연기금(A) + 투신(B) + 사모펀드(C) (원 단위 합산 후 억 원 정수 반올림)
-        abc_raw = raw_inv["연기금(A)"] + raw_inv["투신(B)"] + raw_inv["사모펀드(C)"]
-        out["A+B+C"] = (abc_raw / 100_000_000.0).round(0).astype("int64")
-
-        # A+B+C 수급지배력(%) = (기간 A+B+C 순매수대금 / 기간 누적 거래대금) * 100
         denom_turnover = period_sum_turnover_krw.reindex(target_tickers).replace(0, np.nan)
-        dominance_pct = ((abc_raw / denom_turnover) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
-        out["수급지배력(%)"] = dominance_pct
 
-        # A+B+C ZScore (최근 20영업일 분포 기준)
-        out["ZScore"] = _calc_abc_zscore(n_days)
+        # 외국인 수급 지표 (수급강도=시총비, 수급지배력=거래대금비, ZScore)
+        frgn_raw = raw_inv["외국인"]
+        out["외국인 수급강도(%)"] = ((frgn_raw / mkt_cap_denom) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
+        out["외국인 수급지배력(%)"] = ((frgn_raw / denom_turnover) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
+        out["외국인 ZScore"] = _calc_panel_zscore(df_frgn_panel, n_days)
 
-        # 양매수여부: 해당 기간 외국인 > 0 AND 기관 > 0 -> O / X
-        dual_mask = (raw_inv["외국인"] > 0) & (raw_inv["기관"] > 0)
+        # 사모펀드 수급 지표 (수급강도=시총비, 수급지배력=거래대금비, ZScore)
+        pef_raw = raw_inv["사모펀드"]
+        out["사모 수급강도(%)"] = ((pef_raw / mkt_cap_denom) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
+        out["사모 수급지배력(%)"] = ((pef_raw / denom_turnover) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
+        out["사모 ZScore"] = _calc_panel_zscore(df_pef_panel, n_days)
+
+        # 양매수여부: 해당 기간 외국인 > 0 AND 사모펀드 > 0 -> O / X
+        dual_mask = (frgn_raw > 0) & (pef_raw > 0)
         out["양매수여부"] = dual_mask.map(lambda x: "O" if x else "X")
 
         sheets_dict[sheet_name] = out[MAJORS_EXCEL_COLUMNS].reset_index(drop=True)
@@ -929,7 +952,7 @@ def fetch_majors_net_buying_tables(
 
 def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
     """
-    MajorsNetBuying_YYYY-MM-DD.xlsx 템플릿 서식과 동일하게 3개 시트(1일누적/3일누적/5일누적) 엑셀 바이트 생성
+    MajorsNetBuying_YYYY-MM-DD.xlsx 템플릿 서식과 동일하게 4개 시트(1일누적/3일누적/5일누적/20일누적) 엑셀 바이트 생성
     """
     import io
     from openpyxl.styles import PatternFill, Font, Alignment
@@ -937,7 +960,7 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
 
     buf = io.BytesIO()
 
-    # 헤더 색상 매핑 (MajorsNetBuying_YYYY-MM-DD.xlsx 템플릿 기준 + A+B+C/수급지배력/ZScore 오렌지 계열)
+    # 헤더 색상 매핑 (MajorsNetBuying_YYYY-MM-DD.xlsx 템플릿 기준)
     fill_navy = PatternFill(start_color="2F5597", end_color="2F5597", fill_type="solid")
     fill_green = PatternFill(start_color="70AD47", end_color="70AD47", fill_type="solid")
     fill_amber = PatternFill(start_color="FFC000", end_color="FFC000", fill_type="solid")
@@ -959,20 +982,33 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
         "20일 평균거래대금(억)": 22.0,
         "기간 평균거래대금(억)": 22.0,
         "외국인": 12.0,
-        "개인": 12.0,
+        "외국인 수급강도(%)": 14.0,
+        "외국인 수급지배력(%)": 15.0,
+        "외국인 ZScore": 12.0,
         "기관": 12.0,
-        "연기금(A)": 12.0,
-        "투신(B)": 12.0,
-        "사모펀드(C)": 13.0,
-        "금융투자": 12.0,
-        "A+B+C": 12.0,
-        "수급지배력(%)": 15.0,
-        "ZScore": 12.0,
+        "연기금": 12.0,
+        "투신": 12.0,
+        "사모펀드": 13.0,
+        "사모 수급강도(%)": 14.0,
+        "사모 수급지배력(%)": 15.0,
+        "사모 ZScore": 12.0,
         "양매수여부": 13.0,
     }
 
+    frgn_group = {"외국인", "외국인 수급강도(%)", "외국인 수급지배력(%)", "외국인 ZScore"}
+    inst_group = {"기관", "연기금", "투신"}
+    pef_group = {"사모펀드", "사모 수급강도(%)", "사모 수급지배력(%)", "사모 ZScore"}
+    decimal_cols = {
+        "외국인 수급강도(%)",
+        "외국인 수급지배력(%)",
+        "외국인 ZScore",
+        "사모 수급강도(%)",
+        "사모 수급지배력(%)",
+        "사모 ZScore",
+    }
+
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        for sheet_name in ["1일누적", "3일누적", "5일누적"]:
+        for sheet_name in MAJORS_SHEET_NAMES:
             df_sheet = sheets_dict.get(sheet_name)
             if df_sheet is None:
                 df_sheet = pd.DataFrame(columns=MAJORS_EXCEL_COLUMNS)
@@ -985,27 +1021,28 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
             # 자동 필터
             ws.auto_filter.ref = f"A1:{get_column_letter(max_col)}{max_row}"
 
-            # 1행 헤더 스타일
-            headers = [str(ws.cell(row=1, column=c).value or "").strip() for c in range(1, max_col + 1)]
-            for col_idx, h_name in enumerate(headers, 1):
+            # 1행 헤더 스타일 및 표시 헤더명 매핑
+            internal_headers = [str(ws.cell(row=1, column=c).value or "").strip() for c in range(1, max_col + 1)]
+            for col_idx, h_name in enumerate(internal_headers, 1):
                 cell = ws.cell(row=1, column=col_idx)
+                cell.value = MAJORS_EXCEL_HEADER_MAP.get(h_name, h_name)
                 cell.alignment = align_center
-                if h_name in ["외국인", "개인", "기관"]:
+                if h_name in frgn_group:
                     cell.fill = fill_green
                     cell.font = font_header_black
-                elif h_name in ["연기금(A)", "투신(B)", "사모펀드(C)", "금융투자"]:
+                elif h_name in inst_group:
                     cell.fill = fill_amber
                     cell.font = font_header_black
-                elif h_name in ["A+B+C", "수급지배력(%)", "ZScore"]:
+                elif h_name in pef_group:
                     cell.fill = fill_orange
-                    cell.font = font_header_white
+                    cell.font = font_header_black
                 else:
                     cell.fill = fill_navy
                     cell.font = font_header_white
 
-            # 데이터 셀 스타일 및 서식
+            # 데이터 셀 스타일 및 서식 (모든 음수 빨간색 표시)
             for row_idx in range(2, max_row + 1):
-                for col_idx, h_name in enumerate(headers, 1):
+                for col_idx, h_name in enumerate(internal_headers, 1):
                     cell = ws.cell(row=row_idx, column=col_idx)
                     cell.font = font_data
                     if h_name == "종목코드":
@@ -1018,10 +1055,7 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
                         cell.alignment = align_left
                     elif h_name in ["시장", "양매수여부"]:
                         cell.alignment = align_center
-                    elif h_name in ["시가총액(억)", "20일 평균거래대금(억)", "기간 평균거래대금(억)"]:
-                        cell.number_format = "#,##0;[Red]-#,##0;0"
-                        cell.alignment = align_right
-                    elif h_name in ["수급지배력(%)", "ZScore"]:
+                    elif h_name in decimal_cols:
                         cell.number_format = "#,##0.00;[Red]-#,##0.00;0.00"
                         cell.alignment = align_right
                     else:
@@ -1029,7 +1063,7 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
                         cell.alignment = align_right
 
             # 열 너비 조절
-            for col_idx, h_name in enumerate(headers, 1):
+            for col_idx, h_name in enumerate(internal_headers, 1):
                 col_letter = get_column_letter(col_idx)
                 max_len = 0
                 for row_idx in range(1, max_row + 1):
