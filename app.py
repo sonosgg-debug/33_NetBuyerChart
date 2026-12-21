@@ -591,10 +591,15 @@ with tab_majors:
         progress_bar.empty()
 
         if meta_info.get("error"):
-            st.error(meta_info["error"])
+            st.error(f"❌ {meta_info['error']}")
+            st.session_state.pop("majors_sheets", None)
+            st.session_state.pop("majors_meta", None)
+            st.session_state.pop("majors_excel_bytes", None)
         elif meta_info.get("warning"):
             st.warning(meta_info["warning"])
             st.session_state.pop("majors_sheets", None)
+            st.session_state.pop("majors_meta", None)
+            st.session_state.pop("majors_excel_bytes", None)
         else:
             excel_bytes = build_majors_net_buying_excel(sheets_dict)
             st.session_state["majors_sheets"] = sheets_dict
@@ -613,6 +618,9 @@ with tab_majors:
         saved_excel = st.session_state["majors_excel_bytes"]
         act_date_str = saved_meta["actual_date"]
         excel_filename = f"MajorsNetBuying_{act_date_str}.xlsx"
+
+        if saved_meta.get("partial_warning"):
+            st.warning(f"⚠️ {saved_meta['partial_warning']}")
 
         col_res_title, col_res_dl = st.columns([8, 2], vertical_alignment="bottom")
         with col_res_title:
@@ -654,6 +662,7 @@ with tab_majors:
                 "외국인 수급강도(%)": "{:,.2f}",
                 "외국인 수급지배력(%)": "{:,.2f}",
                 "외국인 ZScore": "{:,.2f}",
+                "외국인 순매수일": "{:,.0f}",
                 "기관": "{:,.0f}",
                 "연기금": "{:,.0f}",
                 "투신": "{:,.0f}",
@@ -661,6 +670,7 @@ with tab_majors:
                 "사모 수급강도(%)": "{:,.2f}",
                 "사모 수급지배력(%)": "{:,.2f}",
                 "사모 ZScore": "{:,.2f}",
+                "사모 순매수일": "{:,.0f}",
             }
 
             def _style_dual(val):

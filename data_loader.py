@@ -141,12 +141,15 @@ def get_kis_access_token() -> str:
 # 3. KRX 백그라운드 자동 인증 (사용자 UI 프롬프트 없이 무인 구동)
 # -----------------------------------------------------------------------------
 _krx_auth_initialized = False
+_krx_auth_last_failed_ts = 0.0
 
-def setup_krx_auth():
-    """백그라운드 자동 KRX 로그인 세션 설정"""
-    global _krx_auth_initialized
-    if _krx_auth_initialized:
-        return
+def setup_krx_auth(force: bool = False):
+    """백그라운드 자동 KRX 로그인 세션 설정 (실패 시 60초 쿨다운으로 반복 지연 방지)"""
+    global _krx_auth_initialized, _krx_auth_last_failed_ts
+    if _krx_auth_initialized and not force:
+        return True
+    if not force and _krx_auth_last_failed_ts > 0 and (time.time() - _krx_auth_last_failed_ts) < 60:
+        return False
 
     # 환경변수 주입 시도
     if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
@@ -179,8 +182,12 @@ def setup_krx_auth():
             if hasattr(krx_auth, "login_krx"):
                 krx_auth.login_krx(login_id, login_pw)
             _krx_auth_initialized = True
+            _krx_auth_last_failed_ts = 0.0
+            return True
         except Exception as e:
+            _krx_auth_last_failed_ts = time.time()
             print(f"[KRX Auth Notice] {e}")
+    return False
 
 # -----------------------------------------------------------------------------
 # 4. 날짜 및 영업일 연산 함수
@@ -497,7 +504,7 @@ def fetch_and_process_data(start_date: str, end_date: str, ticker: str):
 # -----------------------------------------------------------------------------
 MAJORS_SHEET_NAMES = ["1일누적", "3일누적", "5일누적", "20일누적"]
 
-# 내부 DataFrame / 웹 미리보기용 고유 컬럼명 (18개)
+# 내부 DataFrame / 웹 미리보기용 고유 컬럼명 (20개)
 MAJORS_EXCEL_COLUMNS = [
     "종목코드",
     "종목명",
@@ -509,6 +516,7 @@ MAJORS_EXCEL_COLUMNS = [
     "외국인 수급강도(%)",
     "외국인 수급지배력(%)",
     "외국인 ZScore",
+    "외국인 순매수일",
     "기관",
     "연기금",
     "투신",
@@ -516,6 +524,7 @@ MAJORS_EXCEL_COLUMNS = [
     "사모 수급강도(%)",
     "사모 수급지배력(%)",
     "사모 ZScore",
+    "사모 순매수일",
     "양매수여부",
 ]
 
@@ -524,9 +533,11 @@ MAJORS_EXCEL_HEADER_MAP = {
     "외국인 수급강도(%)": "수급강도(%)",
     "외국인 수급지배력(%)": "수급지배력(%)",
     "외국인 ZScore": "ZScore",
+    "외국인 순매수일": "순매수일",
     "사모 수급강도(%)": "수급강도(%)",
     "사모 수급지배력(%)": "수급지배력(%)",
     "사모 ZScore": "ZScore",
+    "사모 순매수일": "순매수일",
 }
 
 MAJORS_INVESTOR_SPECS = [
@@ -885,6 +896,7 @@ def fetch_majors_net_buying_tables(
     ]
     total_calls = len(period_specs) * len(MAJORS_INVESTOR_SPECS)
     call_idx = 0
+    failed_period_calls = 0
     sheets_dict = {}
     period_ranges = {}
     mkt_cap_denom = df_filtered["시가총액"].replace(0, np.nan)
@@ -906,6 +918,7 @@ def fetch_majors_net_buying_tables(
             if df_inv is not None and not df_inv.empty and "순매수거래대금" in df_inv.columns:
                 raw_inv[col_label] = df_inv["순매수거래대금"].reindex(target_tickers).fillna(0.0)
             else:
+                failed_period_calls += 1
                 raw_inv[col_label] = pd.Series(0.0, index=target_tickers)
 
         out = pd.DataFrame(index=target_tickers)
@@ -922,17 +935,25 @@ def fetch_majors_net_buying_tables(
 
         denom_turnover = period_sum_turnover_krw.reindex(target_tickers).replace(0, np.nan)
 
-        # 외국인 수급 지표 (수급강도=시총비, 수급지배력=거래대금비, ZScore)
+        # 외국인 수급 지표 (수급강도=시총비, 수급지배력=거래대금비, ZScore, 순매수일)
         frgn_raw = raw_inv["외국인"]
         out["외국인 수급강도(%)"] = ((frgn_raw / mkt_cap_denom) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
         out["외국인 수급지배력(%)"] = ((frgn_raw / denom_turnover) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
         out["외국인 ZScore"] = _calc_panel_zscore(df_frgn_panel, n_days)
+        if not df_frgn_panel.empty:
+            out["외국인 순매수일"] = (df_frgn_panel.reindex(days_slice).fillna(0.0) > 0).sum(axis=0).reindex(target_tickers).fillna(0).astype("int64")
+        else:
+            out["외국인 순매수일"] = 0
 
-        # 사모펀드 수급 지표 (수급강도=시총비, 수급지배력=거래대금비, ZScore)
+        # 사모펀드 수급 지표 (수급강도=시총비, 수급지배력=거래대금비, ZScore, 순매수일)
         pef_raw = raw_inv["사모펀드"]
         out["사모 수급강도(%)"] = ((pef_raw / mkt_cap_denom) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
         out["사모 수급지배력(%)"] = ((pef_raw / denom_turnover) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0).round(2)
         out["사모 ZScore"] = _calc_panel_zscore(df_pef_panel, n_days)
+        if not df_pef_panel.empty:
+            out["사모 순매수일"] = (df_pef_panel.reindex(days_slice).fillna(0.0) > 0).sum(axis=0).reindex(target_tickers).fillna(0).astype("int64")
+        else:
+            out["사모 순매수일"] = 0
 
         # 양매수여부: 해당 기간 외국인 > 0 AND 사모펀드 > 0 -> O / X
         dual_mask = (frgn_raw > 0) & (pef_raw > 0)
@@ -940,13 +961,38 @@ def fetch_majors_net_buying_tables(
 
         sheets_dict[sheet_name] = out[MAJORS_EXCEL_COLUMNS].reset_index(drop=True)
 
+    # 전체 수급 조회 실패 시(0으로 채워진 가짜 표 노출 방지) 명확한 오류 반환
+    if failed_period_calls >= total_calls:
+        return {}, {
+            "actual_date": actual_date_fmt,
+            "error": (
+                f"KRX 정보데이터시스템 응답 오류(점검 시간, 세션 차단 또는 로그인 실패)로 "
+                f"기준일({actual_date_fmt})의 투자자별 수급 데이터를 가져오지 못했습니다. "
+                f"잠시 후 다시 시도하거나 캐시가 완료된 직전 거래일을 선택해 주세요."
+            ),
+        }
+
+    partial_warnings = []
+    if failed_period_calls > 0:
+        partial_warnings.append(f"기간 수급 조회 {failed_period_calls}/{total_calls}건 누락")
+    if len(df_frgn_panel) < 20 or len(df_pef_panel) < 20:
+        partial_warnings.append(f"일별 패널 일부 누락 (외국인 {len(df_frgn_panel)}일 / 사모 {len(df_pef_panel)}일)")
+
     _report(1.0, "수급 현황 집계 완료!")
     meta = {
         "actual_date": actual_date_fmt,
         "stock_count": len(df_filtered),
         "turnover_days_loaded": len(turnover_by_date),
         "period_ranges": period_ranges,
+        "failed_period_calls": failed_period_calls,
+        "panel_days": {"외국인": len(df_frgn_panel), "사모": len(df_pef_panel)},
     }
+    if partial_warnings:
+        meta["partial_warning"] = (
+            "KRX 서버 응답 지연/오류로 일부 수급 데이터가 누락되었습니다 ("
+            + ", ".join(partial_warnings)
+            + "). 누락된 항목은 0으로 표시될 수 있습니다."
+        )
     return sheets_dict, meta
 
 
@@ -985,6 +1031,7 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
         "외국인 수급강도(%)": 14.0,
         "외국인 수급지배력(%)": 15.0,
         "외국인 ZScore": 12.0,
+        "외국인 순매수일": 11.0,
         "기관": 12.0,
         "연기금": 12.0,
         "투신": 12.0,
@@ -992,12 +1039,13 @@ def build_majors_net_buying_excel(sheets_dict: dict) -> bytes:
         "사모 수급강도(%)": 14.0,
         "사모 수급지배력(%)": 15.0,
         "사모 ZScore": 12.0,
+        "사모 순매수일": 11.0,
         "양매수여부": 13.0,
     }
 
-    frgn_group = {"외국인", "외국인 수급강도(%)", "외국인 수급지배력(%)", "외국인 ZScore"}
+    frgn_group = {"외국인", "외국인 수급강도(%)", "외국인 수급지배력(%)", "외국인 ZScore", "외국인 순매수일"}
     inst_group = {"기관", "연기금", "투신"}
-    pef_group = {"사모펀드", "사모 수급강도(%)", "사모 수급지배력(%)", "사모 ZScore"}
+    pef_group = {"사모펀드", "사모 수급강도(%)", "사모 수급지배력(%)", "사모 ZScore", "사모 순매수일"}
     decimal_cols = {
         "외국인 수급강도(%)",
         "외국인 수급지배력(%)",
