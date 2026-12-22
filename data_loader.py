@@ -712,7 +712,7 @@ def build_single_stock_analytics(
         return {
             "구간": label,
             "평균거래대금(억)": avg_turn_eok,
-            "누적순매수(억)": round(cum_net_eok, 2),
+            "누적순매수(억)": int(round(cum_net_eok, 0)),
             "누적수급강도(%)": cum_intensity,
             "누적수급지배력(%)": cum_dominance,
             "ZScore": z_val,
