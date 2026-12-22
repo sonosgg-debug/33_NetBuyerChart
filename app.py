@@ -31,6 +31,7 @@ from data_loader import (
     load_stock_tickers,
     calculate_dates,
     fetch_and_process_data,
+    build_single_stock_analytics,
     get_latest_expected_trading_day,
     is_krx_trading_day,
     fetch_majors_net_buying_tables,
@@ -493,22 +494,77 @@ with tab_single:
 
             st.plotly_chart(fig, use_container_width=True)
 
-            # 일별 데이터 상세 테이블
-            st.markdown(
-                "<div style='font-size: 1.00rem; font-weight: 600; color: #E2E8F0; margin: 14px 0 6px 0; display: flex; align-items: center; gap: 6px;'>"
-                "<span>📝</span> 일별 데이터 상세"
-                "</div>",
-                unsafe_allow_html=True
+            # 일별 데이터 상세 / 기간 누적 데이터 2개 탭
+            df_daily_detail, df_period_summary = build_single_stock_analytics(
+                df,
+                investor=selected_investor,
+                period_label=selected_period,
             )
-            df_display = df[['주가', selected_investor]].copy()
-            df_display.rename(columns={selected_investor: f'{selected_investor} 순매수 (억원)'}, inplace=True)
-            df_display.index = df_display.index.strftime('%Y-%m-%d')
 
-            styled_display = df_display.sort_index(ascending=False).style.format({
-                '주가': '{:,.0f}',
-                f'{selected_investor} 순매수 (억원)': '{:.2f}'
-            })
-            st.dataframe(styled_display, use_container_width=True)
+            sub_daily_tab, sub_accum_tab = st.tabs(["📝 일별 데이터 상세", "📊 기간 누적 데이터"])
+
+            with sub_daily_tab:
+                if not df_daily_detail.empty:
+                    inv_col_name = f"{selected_investor} 순매수 (억원)"
+
+                    def _style_zscore(val):
+                        if pd.notna(val) and val >= 2.0:
+                            return "color: #f97316; font-weight: 700;"
+                        if pd.notna(val) and val <= -2.0:
+                            return "color: #38bdf8; font-weight: 700;"
+                        return ""
+
+                    styled_daily = (
+                        df_daily_detail.style
+                        .format(
+                            {
+                                "주가": "{:,.0f}",
+                                inv_col_name: "{:,.2f}",
+                                "수급강도(%)": "{:,.2f}",
+                                "수급지배력(%)": "{:,.2f}",
+                                "ZScore": "{:,.2f}",
+                            },
+                            na_rep="—",
+                        )
+                        .map(_style_zscore, subset=["ZScore"])
+                    )
+                    st.dataframe(styled_daily, use_container_width=True)
+                    st.caption("💡 `수급강도(%)`: 당일 순매수 ÷ 당일 시총 | `수급지배력(%)`: 당일 순매수 ÷ 당일 거래대금 | `ZScore`: 최근 20영업일 기준 표준화 점수 (주황색 ≥ +2.0 수급 폭발)")
+                else:
+                    st.info("표시할 일별 데이터가 없습니다.")
+
+            with sub_accum_tab:
+                if not df_period_summary.empty:
+                    def _style_signed(val):
+                        if pd.notna(val) and val > 0:
+                            return "color: #ef4444; font-weight: 600;"
+                        if pd.notna(val) and val < 0:
+                            return "color: #60a5fa; font-weight: 600;"
+                        return ""
+
+                    styled_period = (
+                        df_period_summary.style
+                        .format(
+                            {
+                                "평균거래대금(억)": "{:,.0f}",
+                                "누적순매수(억)": "{:,.2f}",
+                                "누적수급강도(%)": "{:,.2f}",
+                                "누적수급지배력(%)": "{:,.2f}",
+                                "ZScore": "{:,.2f}",
+                                "주가등락률(%)": "{:+,.2f}",
+                            },
+                            na_rep="—",
+                        )
+                        .map(_style_signed, subset=["누적순매수(억)", "주가등락률(%)"])
+                    )
+                    st.dataframe(styled_period, use_container_width=True, hide_index=True)
+                    st.caption(
+                        "💡 `누적수급강도(%)`: 20일 이하는 최신 시총 기준, 20일 초과는 기간 평균 시총 기준 | "
+                        "`ZScore`: 1~5일은 최근 20일, 20일은 최근 60일 롤링 분포 기준 (20일 초과 구간은 통계적 왜곡 방지를 위해 `—` 표기) | "
+                        "`추정평단가(괴리율)`: 순매수(+)일 종가 가중평균 대비 현재가 이격"
+                    )
+                else:
+                    st.info("표시할 기간 누적 데이터가 없습니다.")
 
         with col_right:
             st.markdown(

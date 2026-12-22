@@ -308,13 +308,16 @@ def fetch_stock_ohlcv(start_date: str, end_date: str, ticker: str) -> pd.DataFra
         clean_code = str(ticker).zfill(6)
         headers = {"User-Agent": "Mozilla/5.0"}
         raw_rows = []
-        for p in range(1, 5):
+        for p in range(1, 8):
             url = f"https://m.stock.naver.com/api/stock/{clean_code}/price?pageSize=60&page={p}"
             r = requests.get(url, headers=headers, timeout=4)
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, list) and len(data) > 0:
                     raw_rows.extend(data)
+                    oldest_d = data[-1].get("localTradedAt", "").replace("-", "")
+                    if oldest_d and oldest_d < start_date:
+                        break
                 else:
                     break
             else:
@@ -449,54 +452,290 @@ def fetch_investor_trading_value(start_date: str, end_date: str, ticker: str) ->
     return pd.DataFrame()
 
 # -----------------------------------------------------------------------------
-# 8. 최종 결합 데이터 처리 함수
+# 7-2. 개별종목 일별 시가총액/거래대금 조회 (캐시 + DB 폴백)
+# -----------------------------------------------------------------------------
+def _get_latest_shares_from_db(ticker: str):
+    """SQLite 캐시 DB에서 개별 종목의 최신 상장주식수 조회 (KRX 폴백용)"""
+    db_path = get_krx_db_path()
+    if not db_path.exists():
+        return None
+    clean_code = str(ticker).zfill(6)
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT shares FROM stock_daily_market WHERE ticker = ? ORDER BY date DESC LIMIT 1",
+            (clean_code,),
+        )
+        row = cur.fetchone()
+        conn.close()
+        if row and row[0] and float(row[0]) > 0:
+            return float(row[0])
+    except Exception:
+        pass
+    return None
+
+
+def fetch_stock_market_cap_by_date(start_date: str, end_date: str, ticker: str) -> pd.DataFrame:
+    """
+    개별 종목의 일별 시가총액·거래대금 조회
+    1순위: 로컬 pkl 캐시
+    2순위: PyKRX stock.get_market_cap_by_date
+    """
+    clean_code = str(ticker).zfill(6)
+    cache_file = CACHE_DIR / f"stock_cap_{clean_code}_{start_date}_{end_date}.pkl"
+    today_str = datetime.datetime.now().strftime("%Y%m%d")
+    is_live = (end_date >= today_str)
+
+    if not is_live and cache_file.exists():
+        try:
+            with open(cache_file, "rb") as f:
+                cached = pickle.load(f)
+            if isinstance(cached, pd.DataFrame) and not cached.empty:
+                return cached
+        except Exception:
+            pass
+
+    setup_krx_auth()
+    try:
+        from pykrx import stock
+        df = stock.get_market_cap_by_date(start_date, end_date, clean_code)
+        if df is not None and not df.empty:
+            df.index = pd.to_datetime(df.index)
+            if not is_live:
+                try:
+                    with open(cache_file, "wb") as f:
+                        pickle.dump(df, f)
+                except Exception:
+                    pass
+            return df
+    except Exception as e:
+        print(f"[StockCap] PyKRX fetch notice for {clean_code}: {e}")
+
+    return pd.DataFrame()
+
+
+# -----------------------------------------------------------------------------
+# 8. 최종 결합 데이터 처리 및 개별종목 수급 지표 연산 함수
 # -----------------------------------------------------------------------------
 def fetch_and_process_data(start_date: str, end_date: str, ticker: str):
-    """주가 데이터와 투자자 거래실적 데이터를 병합하여 반환"""
+    """
+    주가 데이터와 투자자 거래실적·시총·거래대금 데이터를 병합하여 반환.
+    20일 롤링 Z-Score 및 멀티 기간 누적 분석을 위해 선행 버퍼(최소 60영업일 확보)를 함께 로드하여
+    반환 DataFrame의 attrs['df_full']에 보관합니다.
+    """
     try:
+        start_dt = datetime.datetime.strptime(start_date, "%Y%m%d").date()
+        end_dt = datetime.datetime.strptime(end_date, "%Y%m%d").date()
+        # 선행 버퍼: 조회 시작일보다 40일 이전 또는 종료일 기준 100일 이전 중 더 이른 날짜
+        ext_start_dt = min(start_dt - datetime.timedelta(days=40), end_dt - datetime.timedelta(days=100))
+        ext_start_date = ext_start_dt.strftime("%Y%m%d")
+
         # 1. 주가 데이터 (OHLCV)
-        df_price = fetch_stock_ohlcv(start_date, end_date, ticker)
-        if df_price.empty:
+        df_price_ext = fetch_stock_ohlcv(ext_start_date, end_date, ticker)
+        if df_price_ext.empty:
             return pd.DataFrame(), None, "주가 데이터를 가져오지 못했습니다. 네트워크 상태를 확인해 주세요."
 
-        # 2. 투자자별 순매수 데이터
-        df_trading = fetch_investor_trading_value(start_date, end_date, ticker)
-        if df_trading.empty:
+        # 2. 투자자별 순매수 데이터 (선행 버퍼 포함)
+        df_trading_ext = fetch_investor_trading_value(ext_start_date, end_date, ticker)
+        if df_trading_ext.empty:
             return pd.DataFrame(), None, "투자자 순매수 데이터가 존재하지 않습니다."
 
-        price_range = f"{df_price.index[0].strftime('%Y-%m-%d')} ~ {df_price.index[-1].strftime('%Y-%m-%d')}"
-        trading_range = f"{df_trading.index[0].strftime('%Y-%m-%d')} ~ {df_trading.index[-1].strftime('%Y-%m-%d')}"
+        df_price_ext.index = pd.to_datetime(df_price_ext.index)
+        df_trading_ext.index = pd.to_datetime(df_trading_ext.index)
+
+        # 기관합계 컬럼 보정
+        기관_항목 = ["금융투자", "보험", "투신", "사모", "은행", "기타금융", "연기금"]
+        exist_cols = [c for c in 기관_항목 if c in df_trading_ext.columns]
+        if exist_cols and "기관합계" not in df_trading_ext.columns:
+            df_trading_ext["기관합계"] = df_trading_ext[exist_cols].sum(axis=1)
+
+        # 투신+사모+연기금 합산 컬럼 생성
+        abc_cols = [c for c in ["투신", "사모", "연기금"] if c in df_trading_ext.columns]
+        if abc_cols:
+            df_trading_ext["투신+사모+연기금"] = df_trading_ext[abc_cols].sum(axis=1)
+
+        # 원 -> 억원 단위 변환
+        for col in df_trading_ext.columns:
+            df_trading_ext[col] = df_trading_ext[col] / 100_000_000.0
+
+        # 3. 일별 시가총액/거래대금 결합 (PyKRX 우선, 실패 시 DB 상장주식수·거래량 기반 근사 폴백)
+        df_cap_ext = fetch_stock_market_cap_by_date(ext_start_date, end_date, ticker)
+        base_cols = [c for c in ["종가", "거래량"] if c in df_price_ext.columns]
+        df_full = df_price_ext[base_cols].join(df_trading_ext, how="inner")
+        df_full.rename(columns={"종가": "주가"}, inplace=True)
+
+        if not df_cap_ext.empty and "시가총액" in df_cap_ext.columns and "거래대금" in df_cap_ext.columns:
+            df_full["시가총액_원"] = df_cap_ext["시가총액"].reindex(df_full.index)
+            df_full["거래대금_원"] = df_cap_ext["거래대금"].reindex(df_full.index)
+        else:
+            df_full["시가총액_원"] = np.nan
+            df_full["거래대금_원"] = np.nan
+
+        # 결측치 폴백 보정
+        if df_full["시가총액_원"].isna().any():
+            latest_shares = _get_latest_shares_from_db(ticker)
+            if latest_shares:
+                df_full["시가총액_원"] = df_full["시가총액_원"].fillna(df_full["주가"] * latest_shares)
+        if df_full["거래대금_원"].isna().any() and "거래량" in df_full.columns:
+            df_full["거래대금_원"] = df_full["거래대금_원"].fillna(df_full["주가"] * df_full["거래량"])
+
+        # 사용자가 선택한 조회 기간으로 슬라이싱
+        start_ts = pd.to_datetime(start_date)
+        end_ts = pd.to_datetime(end_date)
+        df_combined = df_full.loc[(df_full.index >= start_ts) & (df_full.index <= end_ts)].copy()
+        if df_combined.empty:
+            df_combined = df_full.copy()
+
+        price_range = f"{df_combined.index[0].strftime('%Y-%m-%d')} ~ {df_combined.index[-1].strftime('%Y-%m-%d')}"
+        trading_range = f"{df_combined.index[0].strftime('%Y-%m-%d')} ~ {df_combined.index[-1].strftime('%Y-%m-%d')}"
         info_msg = (
             f'<div style="font-size: 0.8rem; color: #BDC1C6; line-height: 1.4; margin-bottom: 5px;">'
             f'📈 <b>주가 범위</b>: {price_range} | 💰 <b>수급 범위</b>: {trading_range}'
             f'</div>'
         )
 
-        df_price.index = pd.to_datetime(df_price.index)
-        df_trading.index = pd.to_datetime(df_trading.index)
-
-        # 기관합계 컬럼 보정
-        기관_항목 = ["금융투자", "보험", "투신", "사모", "은행", "기타금융", "연기금"]
-        exist_cols = [c for c in 기관_항목 if c in df_trading.columns]
-        if exist_cols and "기관합계" not in df_trading.columns:
-            df_trading["기관합계"] = df_trading[exist_cols].sum(axis=1)
-
-        # 투신+사모+연기금 합산 컬럼 생성
-        abc_cols = [c for c in ["투신", "사모", "연기금"] if c in df_trading.columns]
-        if abc_cols:
-            df_trading["투신+사모+연기금"] = df_trading[abc_cols].sum(axis=1)
-
-        # 원 -> 억원 단위 변환
-        for col in df_trading.columns:
-            df_trading[col] = df_trading[col] / 100_000_000.0
-
-        # 결합 (inner join)
-        df_combined = df_price[['종가']].join(df_trading, how='inner')
-        df_combined.rename(columns={'종가': '주가'}, inplace=True)
-
+        # 확장 데이터프레임 첨부 (롤링 ZScore 및 멀티 기간 누적 지표 계산용)
+        df_combined.attrs["df_full"] = df_full
         return df_combined, info_msg, None
     except Exception as e:
         return pd.DataFrame(), None, f"데이터 처리 중 오류가 발생했습니다: {e}"
+
+
+def build_single_stock_analytics(
+    df_combined: pd.DataFrame,
+    investor: str,
+    period_label: str = "3M",
+):
+    """
+    개별종목 대시보드용 2개 분석 테이블 생성:
+    1) df_daily_detail: 일별 주가, 순매수(억원), 수급강도(%), 수급지배력(%), 20일 롤링 ZScore
+    2) df_period_summary: 1일/3일/5일/20일/선택기간 멀티 기간 누적 수급 지표 요약
+    """
+    df_full = df_combined.attrs.get("df_full", df_combined).copy()
+    if df_full.empty or investor not in df_full.columns:
+        return pd.DataFrame(), pd.DataFrame()
+
+    s_inv = df_full[investor].astype(float)
+    s_inv_krw = s_inv * 100_000_000.0
+    mkt_cap = df_full["시가총액_원"].replace(0, np.nan) if "시가총액_원" in df_full.columns else pd.Series(np.nan, index=df_full.index)
+    turnover = df_full["거래대금_원"].replace(0, np.nan) if "거래대금_원" in df_full.columns else pd.Series(np.nan, index=df_full.index)
+
+    # 1. 전체 구간 기준 일별 지표 연산 (조회 시작일 첫 행부터 20일 ZScore 정상 산출)
+    df_full["_수급강도"] = ((s_inv_krw / mkt_cap) * 100.0).replace([np.inf, -np.inf], np.nan).round(2)
+    df_full["_수급지배력"] = ((s_inv_krw / turnover) * 100.0).replace([np.inf, -np.inf], np.nan).round(2)
+
+    roll_mean = s_inv.rolling(window=20, min_periods=5).mean()
+    roll_std = s_inv.rolling(window=20, min_periods=5).std().replace(0, np.nan)
+    df_full["_ZScore"] = ((s_inv - roll_mean) / roll_std).replace([np.inf, -np.inf], np.nan).round(2)
+
+    # 선택 기간 슬라이스 -> 일별 데이터 상세 테이블
+    df_sel = df_full.reindex(df_combined.index).copy()
+    inv_col_name = f"{investor} 순매수 (억원)"
+    df_daily_detail = pd.DataFrame(index=df_sel.index)
+    df_daily_detail["주가"] = df_sel["주가"]
+    df_daily_detail[inv_col_name] = df_sel[investor].round(2)
+    df_daily_detail["수급강도(%)"] = df_sel["_수급강도"]
+    df_daily_detail["수급지배력(%)"] = df_sel["_수급지배력"]
+    df_daily_detail["ZScore"] = df_sel["_ZScore"]
+    df_daily_detail.index = df_daily_detail.index.strftime("%Y-%m-%d")
+    df_daily_detail = df_daily_detail.sort_index(ascending=False)
+
+    # 2. 멀티 기간 누적 요약 테이블 (1일 / 3일 / 5일 / 20일 / 선택기간)
+    latest_close = float(df_full["주가"].iloc[-1])
+    latest_mkt_cap = float(mkt_cap.iloc[-1]) if pd.notna(mkt_cap.iloc[-1]) else np.nan
+    total_avail = len(df_full)
+
+    def _calc_rolling_z(n_days: int):
+        if n_days > 20 or total_avail < max(5, n_days):
+            return np.nan
+        sub_s = s_inv.tail(20) if n_days < 20 else s_inv.tail(60)
+        rolled = sub_s if n_days == 1 else sub_s.rolling(window=n_days).sum().dropna()
+        if len(rolled) < 5:
+            return np.nan
+        std_val = rolled.std()
+        if pd.isna(std_val) or std_val == 0:
+            return np.nan
+        return round(float((rolled.iloc[-1] - rolled.mean()) / std_val), 2)
+
+    def _summarize_slice(label: str, sub_df: pd.DataFrame, fixed_days=None):
+        n_len = len(sub_df)
+        if n_len == 0:
+            return None
+        inv_s = sub_df[investor].astype(float)
+        cum_net_eok = float(inv_s.sum())
+        cum_net_krw = cum_net_eok * 100_000_000.0
+
+        t_s = sub_df["거래대금_원"].dropna() if "거래대금_원" in sub_df.columns else pd.Series(dtype=float)
+        avg_turn_eok = round(float(t_s.mean() / 100_000_000.0), 0) if not t_s.empty else np.nan
+        sum_turn_krw = float(t_s.sum()) if not t_s.empty else 0.0
+
+        # 누적 수급강도(%): 20일 이하는 최신 시총 기준, 20일 초과는 기간 평균 시총 기준 (분모 왜곡 방지)
+        if n_len <= 20:
+            cap_denom = latest_mkt_cap
+        else:
+            cap_s = sub_df["시가총액_원"].dropna() if "시가총액_원" in sub_df.columns else pd.Series(dtype=float)
+            cap_denom = float(cap_s.mean()) if not cap_s.empty else latest_mkt_cap
+        cum_intensity = round((cum_net_krw / cap_denom) * 100.0, 2) if (pd.notna(cap_denom) and cap_denom > 0) else np.nan
+        cum_dominance = round((cum_net_krw / sum_turn_krw) * 100.0, 2) if sum_turn_krw > 0 else np.nan
+
+        z_val = _calc_rolling_z(fixed_days if fixed_days is not None else n_len)
+
+        # 순매수일(비율) & 최근 연속 순매수일 & 수급폭발일(Z>=2.0)
+        buy_days = int((inv_s > 0).sum())
+        buy_ratio = (buy_days / n_len) * 100.0
+        consec_days = 0
+        for v in reversed(inv_s.values):
+            if v > 0:
+                consec_days += 1
+            else:
+                break
+        burst_days = int((sub_df["_ZScore"] >= 2.0).sum())
+
+        # 기간 주가 등락률(%)
+        first_idx = sub_df.index[0]
+        pos_in_full = df_full.index.get_loc(first_idx)
+        if isinstance(pos_in_full, slice):
+            pos_in_full = pos_in_full.start
+        base_price = float(df_full["주가"].iloc[pos_in_full - 1]) if pos_in_full > 0 else float(sub_df["주가"].iloc[0])
+        ret_pct = round(((latest_close / base_price) - 1.0) * 100.0, 2) if base_price > 0 else np.nan
+
+        # 추정 매집 평단가 (순매수 > 0 일의 종가 가중평균) 및 현재가 괴리율
+        pos_df = sub_df[inv_s > 0]
+        if not pos_df.empty and float(pos_df[investor].sum()) > 0:
+            est_price = float((pos_df["주가"] * pos_df[investor]).sum() / pos_df[investor].sum())
+            gap_pct = ((latest_close / est_price) - 1.0) * 100.0
+            est_price_str = f"{est_price:,.0f}원 ({gap_pct:+.1f}%)"
+        else:
+            est_price_str = "—"
+
+        return {
+            "구간": label,
+            "평균거래대금(억)": avg_turn_eok,
+            "누적순매수(억)": round(cum_net_eok, 2),
+            "누적수급강도(%)": cum_intensity,
+            "누적수급지배력(%)": cum_dominance,
+            "ZScore": z_val,
+            "순매수일(비율)": f"{buy_days}/{n_len}일 ({buy_ratio:.0f}%)",
+            "연속순매수": f"{consec_days}일",
+            "수급폭발(Z≥2)": f"{burst_days}일",
+            "주가등락률(%)": ret_pct,
+            "추정평단가(괴리율)": est_price_str,
+        }
+
+    summary_rows = []
+    for n_d, lbl in [(1, "1일"), (3, "3일"), (5, "5일"), (20, "20일")]:
+        if total_avail >= n_d:
+            row = _summarize_slice(lbl, df_full.tail(n_d), fixed_days=n_d)
+            if row:
+                summary_rows.append(row)
+
+    sel_row = _summarize_slice(f"선택기간 ({period_label}, {len(df_sel)}일)", df_sel, fixed_days=len(df_sel))
+    if sel_row:
+        summary_rows.append(sel_row)
+
+    df_period_summary = pd.DataFrame(summary_rows)
+    return df_daily_detail, df_period_summary
 
 
 # -----------------------------------------------------------------------------
