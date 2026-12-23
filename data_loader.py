@@ -649,7 +649,7 @@ def build_single_stock_analytics(
     def _calc_rolling_z(n_days: int):
         if n_days > 20 or total_avail < max(5, n_days):
             return np.nan
-        sub_s = s_inv.tail(20) if n_days < 20 else s_inv.tail(60)
+        sub_s = s_inv.tail(20) if n_days <= 5 else s_inv.tail(60)
         rolled = sub_s if n_days == 1 else sub_s.rolling(window=n_days).sum().dropna()
         if len(rolled) < 5:
             return np.nan
@@ -724,7 +724,7 @@ def build_single_stock_analytics(
         }
 
     summary_rows = []
-    for n_d, lbl in [(1, "1일"), (3, "3일"), (5, "5일"), (20, "20일")]:
+    for n_d, lbl in [(1, "1일"), (3, "3일"), (5, "5일"), (10, "10일"), (20, "20일")]:
         if total_avail >= n_d:
             row = _summarize_slice(lbl, df_full.tail(n_d), fixed_days=n_d)
             if row:
@@ -739,9 +739,9 @@ def build_single_stock_analytics(
 
 
 # -----------------------------------------------------------------------------
-# 9. 메이저 수급 누적 현황 (1일 / 3일 / 5일 / 20일) 조회 및 엑셀 생성
+# 9. 메이저 수급 누적 현황 (1일 / 3일 / 5일 / 10일 / 20일) 조회 및 엑셀 생성
 # -----------------------------------------------------------------------------
-MAJORS_SHEET_NAMES = ["1일누적", "3일누적", "5일누적", "20일누적"]
+MAJORS_SHEET_NAMES = ["1일누적", "3일누적", "5일누적", "10일누적", "20일누적"]
 
 # 내부 DataFrame / 웹 미리보기용 고유 컬럼명 (20개)
 MAJORS_EXCEL_COLUMNS = [
@@ -1051,11 +1051,13 @@ def fetch_majors_net_buying_tables(
         return pd.concat(series_list, axis=1).sum(axis=1)
 
     avg_20d_krw = _calc_avg_turnover_krw(recent_20_days)
+    avg_10d_krw = _calc_avg_turnover_krw(recent_20_days[-10:])
     avg_5d_krw = _calc_avg_turnover_krw(recent_20_days[-5:])
     avg_3d_krw = _calc_avg_turnover_krw(recent_20_days[-3:])
     avg_1d_krw = _calc_avg_turnover_krw(recent_20_days[-1:])
 
     sum_20d_krw = _calc_sum_turnover_krw(recent_20_days)
+    sum_10d_krw = _calc_sum_turnover_krw(recent_20_days[-10:])
     sum_5d_krw = _calc_sum_turnover_krw(recent_20_days[-5:])
     sum_3d_krw = _calc_sum_turnover_krw(recent_20_days[-3:])
     sum_1d_krw = _calc_sum_turnover_krw(recent_20_days[-1:])
@@ -1110,11 +1112,11 @@ def fetch_majors_net_buying_tables(
         """
         지정 패널의 N일 누적 Z-Score 산출
         - n_days=1, 3, 5: 최근 20영업일 구간 내 N일 롤링 합계 분포 기준
-        - n_days=20: 최근 60영업일 구간 내 20일 롤링 합계 분포 기준 (방안 A)
+        - n_days=10, 20: 최근 60영업일 구간 내 N일 롤링 합계 분포 기준
         """
         if df_panel.empty:
             return pd.Series(0.0, index=target_tickers)
-        sub_panel = df_panel.tail(20) if n_days < 20 else df_panel
+        sub_panel = df_panel.tail(20) if n_days <= 5 else df_panel
         if len(sub_panel) < max(5, n_days):
             return pd.Series(0.0, index=target_tickers)
         rolled = sub_panel if n_days == 1 else sub_panel.rolling(window=n_days).sum().dropna(how="all")
@@ -1126,11 +1128,12 @@ def fetch_majors_net_buying_tables(
         z = ((latest - means) / stds).reindex(target_tickers).replace([np.inf, -np.inf], np.nan).fillna(0.0)
         return z.round(2)
 
-    # 5. 1일누적 / 3일누적 / 5일누적 / 20일누적 시트별 투자자 순매수 수집 및 조립
+    # 5. 1일누적 / 3일누적 / 5일누적 / 10일누적 / 20일누적 시트별 투자자 순매수 수집 및 조립
     period_specs = [
         ("1일누적", 1, avg_1d_krw, sum_1d_krw),
         ("3일누적", 3, avg_3d_krw, sum_3d_krw),
         ("5일누적", 5, avg_5d_krw, sum_5d_krw),
+        ("10일누적", 10, avg_10d_krw, sum_10d_krw),
         ("20일누적", 20, avg_20d_krw, sum_20d_krw),
     ]
     total_calls = len(period_specs) * len(MAJORS_INVESTOR_SPECS)
